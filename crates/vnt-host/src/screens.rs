@@ -249,7 +249,7 @@ struct Worker {
     retry: tokio::time::Instant,
     rect: Option<Rect>,
     opening: Option<tokio::task::JoinHandle<Result<Backend, String>>>,
-    last_frame: tokio::time::Instant,
+    last_media_activity: tokio::time::Instant,
     failed: Arc<AtomicBool>,
     send_bitrate: Arc<AtomicU32>,
     unavailable_since: Option<tokio::time::Instant>,
@@ -286,7 +286,7 @@ impl Worker {
             full_chroma_disabled: false,
             rect: None,
             opening: None,
-            last_frame: tokio::time::Instant::now(),
+            last_media_activity: tokio::time::Instant::now(),
             failed: Arc::new(AtomicBool::new(false)),
             send_bitrate: Arc::new(AtomicU32::new(bitrate_kbps)),
             unavailable_since: None,
@@ -412,7 +412,8 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         .send_bitrate
         .store(hello.bitrate_kbps, Ordering::Release);
     let bitrate = worker.send_bitrate.clone();
-    worker.last_frame = tokio::time::Instant::now();
+    let wire_ceiling_kbps = hello.bitrate_kbps;
+    worker.last_media_activity = tokio::time::Instant::now();
     worker.failed.store(false, Ordering::Release);
     worker.unavailable_since = None;
     let info = &mut worker.target.info;
@@ -471,6 +472,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     let failed = worker.failed.clone();
     worker.video_task = Some(tokio::spawn(async move {
         let mut sender = vnt_net::udp::UdpFrameSender::default();
+        sender.set_wire_ceiling_kbps(wire_ceiling_kbps);
         sender.set_fec(fec);
         sender.set_repair(repair);
         let mut seq = vnt_net::udp::VideoSequence::default();
@@ -704,9 +706,13 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     Msg::TransportFeedback(report)=>{
                         if report.session_id==transport.session_id {
                             if let (Some(socket),Some(target))=(&transport.udp,*transport.peer.read().await) {
-                                if let Some(budget)=vnt_net::transport::feedback(socket,target,&report){
-                                    let count=workers.iter().filter(|w|w.open&&!w.closing).count().max(1) as u32;
-                                    for w in workers.iter().filter(|w|w.open&&!w.closing){w.send(Msg::TransportEstimate(pb::TransportEstimate{video_kbps:(budget/count).max(100)}));}
+                                let count=workers.iter().filter(|w|w.open&&!w.closing).count().max(1) as u32;
+                                if let Some(budget)=vnt_net::transport::feedback(socket,target,&report,count==1){
+                                    let share = pb::TransportEstimate {
+                                        video_kbps: (budget.video_kbps / count).max(100),
+                                        video_peak_kbps: budget.video_peak_kbps,
+                                    };
+                                    for w in workers.iter().filter(|w|w.open&&!w.closing){w.send(Msg::TransportEstimate(share));}
                                 }
                             }
                         }
@@ -807,7 +813,11 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 let w=&mut workers[i];
                 if matches!(msg,Msg::VideoFrame(_)|Msg::StreamReset(_)|Msg::DesktopState(_)|Msg::StatsReport(_)|Msg::CursorUpdate(_)|Msg::InputExecution(_)) {
                     if !w.open || w.closing {continue;}
-                    if let Msg::StatsReport(stats)=&msg {if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}}
+                    if let Msg::StatsReport(stats)=&msg {
+                        // A live capture can intentionally hold an unchanged desktop.
+                        w.last_media_activity=tokio::time::Instant::now();
+                        if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}
+                    }
                     if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
                     if let Msg::DesktopState(status)=&msg {w.target.info.available=status.ready;w.target.info.reason=status.reason.clone();if status.ready{w.unavailable_since=None;}else{w.unavailable_since.get_or_insert(tokio::time::Instant::now());}revision+=1;}
                     let wrapped=screen::wrap(w.target.info.stream_id,w.target.info.generation,msg.clone());
@@ -815,7 +825,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         if !w.target.info.available || frame.dependencies.as_ref().is_some_and(|d| d.epoch != w.target.info.epoch) {
                             continue;
                         }
-                        w.last_frame=tokio::time::Instant::now();
+                        w.last_media_activity=tokio::time::Instant::now();
                         if let Some(tx)=&mut w.video_tx {
                             // Never drop a reference frame locally: backpressure this
                             // worker while the other workers retain independent queues.
@@ -857,7 +867,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         if !workers[i].open && i==owner {workers[i].send(Msg::StopVideo(pb::StopVideo{acknowledged:false}));}
                         revision+=1;writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;
                     }
-                    if workers[i].open && !workers[i].closing && workers[i].backend.is_some() && ((workers[i].target.info.available && workers[i].last_frame.elapsed()>Duration::from_secs(10)) || workers[i].unavailable_since.is_some_and(|at|at.elapsed()>Duration::from_secs(2))) {
+                    if workers[i].open && !workers[i].closing && workers[i].backend.is_some() && ((workers[i].target.info.available && workers[i].last_media_activity.elapsed()>Duration::from_secs(10)) || workers[i].unavailable_since.is_some_and(|at|at.elapsed()>Duration::from_secs(2))) {
                         workers[i].stop_backend();workers[i].target.info.available=false;workers[i].target.info.reason="画面暂不可用，正在恢复此屏幕".into();revision+=1;
                         writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;
                     }

@@ -2,7 +2,9 @@
 
 Status: implemented
 
-MF 运行时码率的可修改查询、真实回读和 GPU 输入池复用见[低码率修复](../bug-fix/2026-12-09-windows-media-budget.md)；不支持热更的驱动仍须明确公告重配。
+MF 运行时码率的可修改查询、真实回读和 GPU 输入池复用见[媒体预算修复](../bug-fix/2026-12-09-windows-media-budget.md)。不支持热更的驱动仍须明确公告重配。1080p30 桌面的 MF HEVC 编码速度与画质取舍见[画质档位](../bug-fix/2026-12-10-mf-hevc-desktop-quality.md)。
+
+DXGI 报告系统光标可能进入像素时，共享采集按[单光标修复](../bug-fix/2026-12-10-absolute-cursor-source.md)切换到可排除系统指针的后端。
 
 Windows duplication 原地恢复、QSV 码率 Reset 与转发容量唤醒见[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)，真实桌面切换与配置公告约束继续有效。
 
@@ -28,7 +30,7 @@ Windows 会话构造曾先创建 MF，默认适配器初始化失败时也会先
 
 ## Decision
 
-Windows 使用 D3D11VA 和原生 D3D11 flip-model 可等待交换链，共享设备和上下文锁，独立四槽 GPU 展示纹理池，等待可显示后取最新帧。实际屏幕显示与提交显示分别计时；没有显示时间戳时实际显示项为空。支持时允许撕裂，不支持时同步呈现；硬解失败保留同格式软解。macOS 使用原生 Metal，共用 Rust 显示接口。
+Windows 使用 D3D11VA 和 D3D11，macOS 使用 VideoToolbox 和 Metal。独立四槽 GPU 展示纹理池隔离解码参考帧。两端将视频与控件提交到同一 GPUI 窗口表面。缺少显示时间戳时实际显示项为空。硬解失败保留同格式软解。窗口与视口归属见 [GPUI 远控窗口](2026-12-10-gpui-remote-windows.md)。
 
 DXGI 优先，WGC/GDI 按能力兜底。GPU 完成裁剪、缩放和 NV12 转换。Windows 会话在首帧配置时按采集适配器尝试 NVENC/AMF/QSV，随后尝试默认适配器。原生创建或配置失败后才创建 MF，再回退同格式软件。启动只对原生样本未验证通过的格式探测 MF。HDR 与 4:4:4 使用上层的带原因格式降级。重配区分热应用与重建，全部候选失败时保留原实例与已应用的参数。采集率与提交率分离。
 
@@ -60,7 +62,7 @@ UHD 630 上共用采集设备时，GPU 预处理提交和 QSV 等待呈 16ms 周
 
 ## 模块与生命周期
 
-`crates/vnt-render` 管理进程内 FFmpeg 解码与原生 GPU 显示；Tauri `video.rs` 管理入队、会话与窗口归属。前端经 `remote-contracts.ts` 使用注入的桌面实现，透明 WebView 只交换视口、输入和状态，GPU 句柄与 AVFrame 不进入 IPC。Android 保留原生媒体实现，`dragFullWindows` 默认 false。显示视图在 UI 主线程创建和移除，移除前先停止展示；窗口绑定 token 防止旧异步完成覆盖新窗口。
+`crates/vnt-render` 管理进程内 FFmpeg 解码和 GPU 绘制。`src-tauri/src/video.rs` 管理有界媒体队列，`gpui_viewer.rs` 管理窗口、流归属和输入。设备管理通过 Tauri 命令打开远控窗口，GPU 句柄与 AVFrame 保持在 Rust 原生链路内。Android 使用原生媒体实现，`dragFullWindows` 默认 false。
 
 每流独立维护压缩队列、代次和关键帧等待；超过 8 帧或 100ms 的积压使参考链作废并请求关键帧。待显示槽只保留最新帧，已提交的 GPU 租约另行等待完成；四槽池满时丢弃展示候选并继续解码参考链。硬解初始化失败采用同格式软解，输出后发生错误先重建一次再降级。设备丢失重建设备和显示面，并让所有流等待新的关键帧。
 

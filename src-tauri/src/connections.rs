@@ -10,24 +10,15 @@ pub struct Connections {
     pub handle: Option<ClientHandle>,
     pub info: Option<crate::client::ClientSessionInfo>,
     pub video: Option<std::sync::Arc<crate::video::VideoSession>>,
-    pub input_lane: std::sync::Arc<tokio::sync::Mutex<()>>,
-    pub keyboard_owner: Option<String>,
-
-    #[cfg(any(windows, target_os = "macos"))]
-    pub keyboard: Option<crate::keyboard::KeyboardCapture>,
 }
 
 impl Connections {
     pub fn cancel(&mut self) {
         self.video = None;
         self.info = None;
-        self.keyboard_owner = None;
-        self.input_lane = Default::default();
         self.generation = self.generation.wrapping_add(1);
         self.event_generation
             .store(self.generation, std::sync::atomic::Ordering::Release);
-        #[cfg(any(windows, target_os = "macos"))]
-        self.keyboard.take();
         if let Some(pending) = self.pending.take() {
             pending.cancel();
         }
@@ -78,11 +69,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reconnect_invalidates_the_old_input_lane_and_window_generation() {
+    fn reconnect_invalidates_the_old_window_generation() {
         let mut connection = Connections::default();
         let (generation, _) = connection.begin();
-        let lane = connection.input_lane.clone();
-        connection.keyboard_owner = Some("child".into());
         connection.begin();
         assert!(!connection.is_current(generation));
         assert_ne!(
@@ -91,8 +80,6 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             generation
         );
-        assert!(!std::sync::Arc::ptr_eq(&lane, &connection.input_lane));
-        assert!(connection.keyboard_owner.is_none());
     }
 
     #[test]

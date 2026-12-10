@@ -49,13 +49,13 @@ struct Worker {
 // Network clients enter serve_screens, which owns transport estimates.
 #[derive(Default)]
 struct MediaControl {
-    video_kbps: Option<u32>,
+    budget: Option<pb::TransportEstimate>,
 }
 impl MediaControl {
     fn accept(&mut self, message: &ControlMessage) -> bool {
         match message {
             ControlMessage::TransportEstimate(estimate) => {
-                self.video_kbps = Some(estimate.video_kbps);
+                self.budget = Some(*estimate);
                 true
             }
             ControlMessage::InputEvent(_)
@@ -66,9 +66,7 @@ impl MediaControl {
     }
 
     fn restored_budget(&self) -> Option<ControlMessage> {
-        self.video_kbps.map(|video_kbps| {
-            ControlMessage::TransportEstimate(pb::TransportEstimate { video_kbps })
-        })
+        self.budget.map(ControlMessage::TransportEstimate)
     }
 }
 #[derive(Clone)]
@@ -1266,8 +1264,15 @@ async fn session(
     } else {
         (None, None)
     };
-    let mut udp_video = (transport != vnt_proto::Transport::Tcp)
-        .then(|| VideoSender::with_repair(udp.clone(), id, fec.clone(), video_repair.clone()));
+    let mut udp_video = (transport != vnt_proto::Transport::Tcp).then(|| {
+        VideoSender::with_repair(
+            udp.clone(),
+            id,
+            hello.bitrate_kbps,
+            fec.clone(),
+            video_repair.clone(),
+        )
+    });
     let mut pending_video: Option<video::PendingVideo> = None;
     let start = std::time::Instant::now();
     let mut last_activity = std::time::Instant::now();
@@ -1421,8 +1426,8 @@ async fn session(
                     ControlMessage::TransportFeedback(report) => {
                         if report.session_id==id {
                             if let Some(addr)=*target.read().await {
-                                if let Some(budget)=vnt_net::transport::feedback(&udp,addr,&report){
-                                    if let Some(w)=media.as_mut(){send(&mut w.channel,&ControlMessage::TransportEstimate(pb::TransportEstimate{video_kbps:budget})).await?;}
+                                if let Some(budget)=vnt_net::transport::feedback(&udp,addr,&report,true){
+                                    if let Some(w)=media.as_mut(){send(&mut w.channel,&ControlMessage::TransportEstimate(budget)).await?;}
                                 }
                             }
                         }
@@ -1479,7 +1484,7 @@ async fn session(
                 }
             },
             sent=async { pending_video.as_mut().unwrap().await }, if video_pending => {
-                sent.context("转发采集视频失败")?;
+                video_recovery.delivered(sent.context("转发采集视频失败")?);
                 pending_video = None;
             },
             received=async{
@@ -2138,7 +2143,7 @@ mod startup_tests {
                 matches!(client.recv().await.unwrap(), Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == pts)
             );
         }
-        pending.await.unwrap();
+        assert!(!pending.await.unwrap());
         assert!(
             matches!(client.recv().await.unwrap(), Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == 3)
         );
@@ -2157,6 +2162,7 @@ mod startup_tests {
             &host,
             pb::VideoFrame {
                 pts_ms: 6,
+                keyframe: true,
                 ..Default::default()
             },
         );
@@ -2184,6 +2190,27 @@ mod startup_tests {
                 .await
                 .is_err()
         );
+
+        let mut recovery = video::VideoRecovery::default();
+        recovery.dropped();
+        let now = std::time::Instant::now();
+        assert!(recovery.request_due(now));
+        let completed = video::forward_video(
+            &host,
+            pb::VideoFrame {
+                pts_ms: 7,
+                keyframe: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        recovery.delivered(completed);
+        assert!(matches!(
+            client.recv().await.unwrap(),
+            Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == 7 && frame.keyframe
+        ));
+        assert!(!recovery.request_due(now + Duration::from_secs(2)));
     }
 
     #[test]
@@ -2194,13 +2221,14 @@ mod startup_tests {
             assert!(
                 control.accept(&ControlMessage::TransportEstimate(pb::TransportEstimate {
                     video_kbps,
+                    video_peak_kbps: video_kbps + 1000,
                 }))
             );
         }
         assert!(control.accept(&ControlMessage::RequestKeyframe));
         assert!(!control.accept(&ControlMessage::SendSas));
         assert!(
-            matches!(control.restored_budget(), Some(ControlMessage::TransportEstimate(estimate)) if estimate.video_kbps == 3000)
+            matches!(control.restored_budget(), Some(ControlMessage::TransportEstimate(estimate)) if estimate.video_kbps == 3000 && estimate.video_peak_kbps == 4000)
         );
     }
 
@@ -2253,7 +2281,10 @@ mod startup_tests {
 
         // Reuse the service's control dispatch, not a direct agent-only send.
         // The outer screen router computes this payload share from its wire budget.
-        let message = ControlMessage::TransportEstimate(pb::TransportEstimate { video_kbps: 3000 });
+        let message = ControlMessage::TransportEstimate(pb::TransportEstimate {
+            video_kbps: 3000,
+            video_peak_kbps: 4000,
+        });
         let mut control = MediaControl::default();
         if control.accept(&message) {
             relay.send(&message).await.unwrap();

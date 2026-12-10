@@ -205,9 +205,7 @@ async fn closing_controller_windows_allows_reconnect_without_restarting_shared_s
         config_update: Default::default(),
         next_window: std::sync::atomic::AtomicU64::new(1),
         resolution_notices: Default::default(),
-        window_params: Default::default(),
         client: Default::default(),
-        child_windows: Default::default(),
     };
     let connect = |fps| {
         client::connect_split(

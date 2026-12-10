@@ -1,6 +1,6 @@
 # Release 与应用内更新
 
-公开仓库及默认更新源为 `vnt-dev/vnt-remote`。普通 push 不运行 Checks，仅 PR 运行校验；推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包、免安装 EXE 和 macOS arm64 免安装 app.zip。
+公开仓库及默认更新源为 `vnt-dev/vnt-remote`。普通 push 不运行 Checks，PR 运行校验。推送 `v*` 标签或手动运行 Release 会构建 Windows x64 安装包和免安装 ZIP，以及 macOS arm64 DMG 和免安装 ZIP。
 
 ## 首次配置
 
@@ -21,7 +21,7 @@
 
 1. 将根目录 `package.json`、`Cargo.toml` 的 workspace 版本与 `src-tauri/tauri.conf.json` 版本改成同一个值；同步 npm/Cargo 锁文件中本项目的版本。
 2. 提交后创建并推送相同版本标签，首版为 `v0.1.0`。手动运行 Release 时也必须填写已存在的版本标签。
-3. 工作流验证版本一致，构建交互式 Inno 安装包和静默 Inno 更新包，签名更新包并创建 **Draft Release**，上传两种安装包、更新包 `.sig`、通用 Windows x64 `latest.json`，以及 Windows 与 macOS 免安装产物。
+3. 工作流验证版本一致并创建 **Draft Release**。Windows 作业上传交互式 Inno 安装包、静默 Inno 更新包、更新包 `.sig`、通用 Windows x64 `latest.json` 和免安装 ZIP。macOS 作业上传 DMG 和免安装 ZIP。
 4. 两个平台上传成功后，工作流自动在现有 Release notes 末尾追加系统版本、架构、安装类型与实际附件下载链接的表格，并在安卓同标签 Release 已发布时加入其 APK 下载链接。重跑时更新已有下载表格，可以补入稍后发布的安卓附件。上传和更新说明均保留已有 Release title 及表格之外的说明。
 5. 检查产物后在 GitHub 发布该草稿。稳定版发布后，已安装客户端即可从设置页检查更新。预发布版本不作为 latest 稳定更新源。
 
@@ -37,6 +37,6 @@
 
 端到端验收需要先发布一个签名的新版本，再从较旧的已安装版本依次检查、下载、切换页面观察进度、安装并确认应用版本及被控服务状态。
 
-## macOS 免安装发布
+## macOS 发布
 
-发布流程先创建统一草稿 Release，Windows 与 macOS 作业随后上传各自产物。macOS 使用 `macos-15` Apple Silicon runner，运行 `npm run build:portable`，仅上传 `*-macos-arm64-portable.app.zip`，不参与 Windows 的 `latest.json` 自动更新产物。macOS 不要求 Tauri updater 签名密钥，默认 ad-hoc 本地签名；首次运行、安全限制及双机验收见 [macOS 文档](macos.md)。主控与被控须使用兼容的当前协议。
+macOS 使用 `macos-15` Apple Silicon runner，运行 `npm run build:portable`。打包脚本将完成运行库暂存与签名的 `.app` 封装成 `*-macos-arm64.dmg` 和 `*-macos-arm64-portable.app.zip`。DMG 提供「应用程序（Applications）」快捷方式。macOS 应用默认采用 ad-hoc 签名，升级通过下载新版并替换应用完成。首次运行与授权步骤见 [macOS 文档](macos.md)。

@@ -13,14 +13,12 @@ fn main() {
         );
     }
     tauri_build::build();
-    // GUI integration tests that instantiate a real WebView need Common Controls v6 too.
-    // tauri-build only links its resource manifest into application binaries.
+    // The WebView tests and GPUI probe use the same Common Controls v6 manifest
+    // as the application. tauri-build links this resource only for binaries.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!(
-            "cargo:rustc-link-arg-tests={}",
-            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
-                .join("resource.lib")
-                .display()
-        );
+        let resource =
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("resource.lib");
+        println!("cargo:rustc-link-arg-tests={}", resource.display());
+        println!("cargo:rustc-link-arg-examples={}", resource.display());
     }
 }

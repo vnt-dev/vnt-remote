@@ -92,36 +92,3 @@ struct PlatformDecoder {
     }
 };
 #include "common.hpp"
-
-static char hdr_key, observer_key;
-extern "C" bool vnt_video_layer_hdr_supported(void *raw) {
-    return [objc_getAssociatedObject((__bridge id)raw,&hdr_key) boolValue];
-}
-static void update_hdr(NSView *view) {
-    NSScreen *screen=view.window.screen ?: NSScreen.mainScreen;
-    objc_setAssociatedObject(view.layer,&hdr_key,@(screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1),OBJC_ASSOCIATION_RETAIN);
-}
-// Only called on the AppKit main thread. The returned retained view is owned by Rust.
-extern "C" void *vnt_video_view_create(void *parent) {
-    NSView *root = (__bridge NSView *)parent;
-    NSView *view = [[NSView alloc] initWithFrame:root.bounds];
-    view.wantsLayer = YES;
-    view.layer = [CAMetalLayer layer];
-    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [root addSubview:view positioned:NSWindowBelow relativeTo:nil];
-    update_hdr(view);
-    __weak NSView *weakView=view;
-    id observer=[[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeScreenNotification object:view.window queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){(void)note;NSView *strong=weakView;if(strong)update_hdr(strong);}];
-    objc_setAssociatedObject(view,&observer_key,observer,OBJC_ASSOCIATION_RETAIN);
-    return (__bridge_retained void *)view;
-}
-extern "C" void *vnt_video_view_layer(void *raw) {
-    NSView *view=(__bridge NSView *)raw;update_hdr(view);
-    return (__bridge void *)view.layer;
-}
-extern "C" void vnt_video_view_destroy(void *raw) {
-    NSView *view = (__bridge_transfer NSView *)raw;
-    id observer=objc_getAssociatedObject(view,&observer_key);
-    if(observer)[[NSNotificationCenter defaultCenter] removeObserver:observer];
-    [view removeFromSuperview];
-}

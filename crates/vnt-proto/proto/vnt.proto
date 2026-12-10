@@ -81,7 +81,11 @@ message TransportFeedback {
   bool truncated = 6;
 }
 // Local broker-to-worker share of the authenticated connection's wire budget.
-message TransportEstimate { uint32 video_kbps = 1; }
+message TransportEstimate {
+  uint32 video_kbps = 1;
+  // Zero preserves the behavior of estimates from older local workers.
+  uint32 video_peak_kbps = 2;
+}
 
 // 服务端可用的编码能力（运行时探测：MF 硬件编码器 / 软件编码器）
 enum VideoFormat { VIDEO_YUV420_8 = 0; VIDEO_YUV444_8 = 1; VIDEO_HDR420_10 = 2; VIDEO_HDR444_10 = 3; }

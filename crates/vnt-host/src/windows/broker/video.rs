@@ -6,7 +6,8 @@ use std::{
 
 /// One owned send, retained across select! polls. Backpressure may suspend this
 /// future, but it must not suspend the service's input/control dispatch loop.
-pub(super) type PendingVideo = futures_util::future::BoxFuture<'static, io::Result<()>>;
+/// The result identifies whether the successfully forwarded frame was a keyframe.
+pub(super) type PendingVideo = futures_util::future::BoxFuture<'static, io::Result<bool>>;
 
 pub(super) fn forward_video(
     remote: &vnt_net::session::SessionChannel,
@@ -14,9 +15,11 @@ pub(super) fn forward_video(
 ) -> PendingVideo {
     let mut writer = remote.fork_writer().expect("managed remote session");
     Box::pin(async move {
+        let keyframe = frame.keyframe;
         writer
             .send_owned(vnt_proto::control::ControlMessage::VideoFrame(frame))
-            .await
+            .await?;
+        Ok(keyframe)
     })
 }
 
@@ -68,6 +71,7 @@ pub(super) struct VideoSender {
     sequence: std::sync::Arc<std::sync::Mutex<vnt_net::udp::VideoSequence>>,
     pub(super) sent: std::sync::Arc<std::sync::Mutex<(u64, u64)>>,
     task: tokio::task::JoinHandle<()>,
+    wire_ceiling_kbps: Option<u32>,
     fec: Option<vnt_net::fec::Sender>,
     repair: Option<vnt_net::repair::VideoRepair>,
 }
@@ -96,6 +100,7 @@ impl VideoSender {
         Self::with_sequence(
             socket,
             session_id,
+            None,
             Default::default(),
             Default::default(),
             fec,
@@ -106,12 +111,14 @@ impl VideoSender {
     pub(super) fn with_repair(
         socket: std::sync::Arc<vnt_net::datagram::Datagram>,
         session_id: u32,
+        wire_ceiling_kbps: u32,
         fec: Option<vnt_net::fec::Sender>,
         repair: Option<vnt_net::repair::VideoRepair>,
     ) -> Self {
         Self::with_sequence(
             socket,
             session_id,
+            Some(wire_ceiling_kbps),
             Default::default(),
             Default::default(),
             fec,
@@ -121,6 +128,7 @@ impl VideoSender {
     fn with_sequence(
         socket: std::sync::Arc<vnt_net::datagram::Datagram>,
         session_id: u32,
+        wire_ceiling_kbps: Option<u32>,
         sequence: std::sync::Arc<std::sync::Mutex<vnt_net::udp::VideoSequence>>,
         sent: std::sync::Arc<std::sync::Mutex<(u64, u64)>>,
         fec: Option<vnt_net::fec::Sender>,
@@ -134,6 +142,9 @@ impl VideoSender {
         let sender_repair = repair.clone();
         let task = tokio::spawn(async move {
             let mut sender = vnt_net::udp::UdpFrameSender::default();
+            if let Some(kbps) = wire_ceiling_kbps {
+                sender.set_wire_ceiling_kbps(kbps);
+            }
             sender.set_fec(sender_fec);
             sender.set_repair(sender_repair);
             let mut recovery = VideoRecovery::default();
@@ -201,6 +212,7 @@ impl VideoSender {
             tx,
             events,
             task,
+            wire_ceiling_kbps,
             sequence,
             sent,
         }
@@ -218,6 +230,7 @@ impl VideoSender {
         *self = Self::with_sequence(
             socket,
             session_id,
+            self.wire_ceiling_kbps,
             self.sequence.clone(),
             self.sent.clone(),
             self.fec.clone(),

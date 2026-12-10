@@ -20,6 +20,7 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 
 - [Windows SDK 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)、[SVT 原生构建](../bug-fix/2026-12-07-svt-release-build.md)：部分重叠，持有构建失败的原因及代码修复；本篇只持有 Checks 的触发与结果归属，互不替代。
 - [原生后端](../../proposed/architecture/2026-12-05-native-metal-cleanup.md)：部分重叠，继续持有硬件测试与普通 CI 的边界；增加触发方式不增加设备验收范围。
+- [macOS DMG 打包](2026-12-09-macos-dmg.md)记录 macOS 任务收集的 DMG 和 ZIP 附件。
 - 其余活跃笔记持有运行时行为，没有相同触发策略；没有相关 rejected 或 archived 记录。
 
 ## Alternatives considered

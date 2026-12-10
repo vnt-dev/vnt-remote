@@ -1,6 +1,6 @@
 //! Tauri 命令（前端 invoke 入口）。
 
-use crate::client::{ConnectParams, InputArg};
+use crate::client::ConnectParams;
 use crate::config::AppConfig;
 use crate::AppState;
 #[cfg(windows)]
@@ -509,70 +509,46 @@ pub async fn list_audio_playback_devices() -> Result<Vec<vnt_audio::PlaybackDevi
 
 // ---------- 控制端 ----------
 
-#[tauri::command]
-pub async fn client_connect(
+pub(crate) async fn connect_control(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    window: tauri::WebviewWindow,
+    state: &AppState,
+    label: &str,
     mut params: ConnectParams,
+    gpu: std::sync::Arc<vnt_render::gpu::Gpu>,
 ) -> Result<crate::client::ClientSessionInfo, String> {
     params.validate()?;
-    crate::video::negotiate(&mut params).await?;
-    let mut resolution_notice = state
+    crate::video::negotiate_on(&mut params, gpu.clone()).await?;
+    let resolution_notice = state
         .resolution_notices
         .lock()
         .unwrap()
-        .get(window.label())
+        .get(label)
         .cloned()
         .unwrap_or_default();
-    if params.resolution_mode != "none" && (params.target_width == 0 || params.target_height == 0) {
-        match window.current_monitor() {
-            Ok(Some(monitor)) => {
-                params.target_width = monitor.size().width;
-                params.target_height = monitor.size().height;
-            }
-            _ => {
-                params.resolution_mode = "none".into();
-                resolution_notice = "无法获取主控屏幕尺寸，按原分辨率连接".into();
-            }
-        }
-    }
-    if state
-        .child_windows
-        .lock()
-        .unwrap()
-        .contains_key(window.label())
-    {
-        return Err("子窗口不能建立独立连接".into());
-    }
-    let label = window.label().to_string();
-    crate::remote_windows::close_children(&app, &label);
-    crate::video::close(&app, &label);
-    let (generation, cancel) = state
-        .client
-        .lock()
-        .unwrap()
-        .get_mut(&label)
-        .ok_or("控制窗口已关闭")?
-        .begin();
-    let sink = std::sync::Arc::new(crate::WindowEventSink(
-        app.clone(),
-        label.clone(),
+    #[cfg(target_os = "macos")]
+    let _ = app;
+    let label = label.to_owned();
+    let (generation, cancel, epoch) = {
+        let mut clients = state.client.lock().unwrap();
+        let connection = clients.get_mut(&label).ok_or("控制窗口已关闭")?;
+        let (generation, cancel) = connection.begin();
+        (generation, cancel, connection.event_generation.clone())
+    };
+    let sink = std::sync::Arc::new(crate::WindowEventSink {
+        label: label.clone(),
         generation,
-        state
-            .client
-            .lock()
-            .unwrap()
-            .get(&label)
-            .ok_or("控制窗口已关闭")?
-            .event_generation
-            .clone(),
-    ));
+        epoch,
+    });
     let clipboard = state.clipboard.clone();
-    let video_event = crate::video::event(app.clone(), label.clone(), generation, sink.3.clone());
+    let video_sink = sink.clone();
     let hardware = params.hardware_codecs.clone();
     let video = tauri::async_runtime::spawn_blocking(move || {
-        crate::video::VideoSession::new(hardware, video_event)
+        let event = std::sync::Arc::new(move |value: serde_json::Value| {
+            if value["type"] == "rendererError" {
+                video_sink.emit("renderer://error", &value);
+            }
+        });
+        crate::video::VideoSession::new_on(gpu, hardware, event)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -610,6 +586,9 @@ pub async fn client_connect(
     if !resolution_notice.is_empty() {
         info.resolution_reason = resolution_notice;
     }
+    video
+        .renderer
+        .set_remote_cursor_visible(info.view_only || info.mouse_mode == "relative");
     video.set_control(handle.control_tx.clone());
     connections.commit(generation, handle)?;
     connections.video = Some(video);
@@ -617,68 +596,6 @@ pub async fn client_connect(
     Ok(info)
 }
 
-#[tauri::command]
-pub async fn client_disconnect(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    session_id: Option<u32>,
-) -> Result<(), String> {
-    let child = state
-        .child_windows
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .cloned();
-    if let Some(child) = child {
-        if session_id.is_none_or(|id| id == child.session_id) {
-            let _ = window.close();
-        }
-        return Ok(());
-    }
-    // An obsolete frontend must not tear down a replacement session's children.
-    let matches = state
-        .client
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .is_some_and(|c| {
-            session_id.is_none()
-                || c.handle
-                    .as_ref()
-                    .is_some_and(|h| Some(h.session_id()) == session_id)
-        });
-    if !matches {
-        return Ok(());
-    }
-    crate::remote_windows::close_children(&app, window.label());
-    crate::video::close(&app, window.label());
-    let mut clients = state.client.lock().unwrap();
-    let Some(connections) = clients.get_mut(window.label()) else {
-        return Ok(());
-    };
-    if session_id.is_none()
-        || connections
-            .handle
-            .as_ref()
-            .is_some_and(|handle| Some(handle.session_id()) == session_id)
-    {
-        connections.cancel();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn client_send_input(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    event: InputArg,
-    session_id: u32,
-) -> Result<(), String> {
-    send_input_batch_target(&window, state, vec![event], session_id, None).await
-}
-
-/// Only the requesting window's current session can own keyboard capture.
 #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardCaptureArea {
@@ -688,308 +605,6 @@ pub struct KeyboardCaptureArea {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-}
-
-#[tauri::command]
-pub async fn client_set_keyboard_capture(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    session_id: u32,
-    enabled: bool,
-    area: Option<KeyboardCaptureArea>,
-    target: Option<crate::client::ScreenInputTarget>,
-) -> Result<bool, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        // Hover owns the keyboard, including a visible background window.
-        // Native hit testing verifies the cursor against this client rectangle
-        // and the topmost window, independently of delayed webview events.
-        let owner = crate::remote_windows::owner(&state, window.label(), session_id)?;
-        let lane = state
-            .client
-            .lock()
-            .unwrap()
-            .get(&owner)
-            .ok_or("会话已结束")?
-            .input_lane
-            .clone();
-        let _guard = lane.lock().await;
-        if !state
-            .client
-            .lock()
-            .unwrap()
-            .get(&owner)
-            .is_some_and(|c| std::sync::Arc::ptr_eq(&c.input_lane, &lane))
-        {
-            return Ok(false);
-        }
-        if enabled {
-            if let Some(target) = target {
-                if crate::remote_windows::claim(&window, &state, &owner, session_id, target)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        #[cfg(windows)]
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        #[cfg(target_os = "macos")]
-        let hwnd = window.ns_window().map_err(|e| e.to_string())? as usize;
-        let mut clients = state.client.lock().unwrap();
-        let Some(connection) = clients.get_mut(&owner) else {
-            return Ok(false);
-        };
-        let Some(handle) = connection
-            .handle
-            .as_ref()
-            .filter(|h| h.session_id() == session_id)
-        else {
-            return Ok(false);
-        };
-        if !enabled {
-            if connection.keyboard_owner.as_deref() != Some(window.label()) {
-                return Ok(false);
-            }
-            connection.keyboard.take();
-            connection.keyboard_owner = None;
-            return Ok(false);
-        }
-        let area = area
-            .filter(|r| r.right > r.left && r.bottom > r.top)
-            .ok_or("远程画面范围无效")?;
-        if let Some(capture) = connection.keyboard.as_ref() {
-            capture.set_area(area);
-        } else {
-            #[cfg(windows)]
-            let native_window = windows::Win32::Foundation::HWND(hwnd.0);
-            #[cfg(target_os = "macos")]
-            let native_window = hwnd;
-            connection.keyboard = Some(handle.capture_keyboard(native_window, area, target)?);
-            connection.keyboard_owner = Some(window.label().to_owned());
-        }
-        Ok(true)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (window, state, session_id, enabled, area, target);
-        Ok(false)
-    }
-}
-
-/// 批量上行输入事件（顺序即数组顺序）。
-///
-/// 相比逐事件 invoke：拥塞时不会出现"旧坐标占着 IPC、松键事件排在后面"
-/// 的队头阻塞——整批一次往返送达，批内顺序由发送端保证。
-#[tauri::command]
-pub async fn client_send_input_batch(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    events: Vec<InputArg>,
-    session_id: u32,
-    target: Option<crate::client::ScreenInputTarget>,
-) -> Result<(), String> {
-    send_input_batch_target(&window, state, events, session_id, target).await
-}
-
-async fn send_input_batch_target(
-    window: &tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    events: Vec<InputArg>,
-    session_id: u32,
-    target: Option<crate::client::ScreenInputTarget>,
-) -> Result<(), String> {
-    if events.is_empty() {
-        return Ok(());
-    }
-    let owner = crate::remote_windows::owner(&state, window.label(), session_id)?;
-    let label = owner.as_str();
-    let lane = state
-        .client
-        .lock()
-        .unwrap()
-        .get(label)
-        .ok_or("会话已结束")?
-        .input_lane
-        .clone();
-    let _guard = lane.lock().await;
-    if !state
-        .client
-        .lock()
-        .unwrap()
-        .get(label)
-        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.input_lane, &lane))
-    {
-        return Ok(());
-    }
-    let target = if let Some(target) = target {
-        let Some(target) =
-            crate::remote_windows::claim(window, &state, label, session_id, target).await?
-        else {
-            return Ok(());
-        };
-        Some(target)
-    } else {
-        if label != window.label() {
-            return Ok(());
-        }
-        None
-    };
-    // 锁内只取 Sender 克隆，避免 MutexGuard 跨 await
-    let tx = state
-        .client
-        .lock()
-        .unwrap()
-        .get(label)
-        .filter(|connections| std::sync::Arc::ptr_eq(&connections.input_lane, &lane))
-        .and_then(|connections| connections.handle.as_ref())
-        .filter(|h| {
-            h.session_id() == session_id
-                && h.control_available()
-                && h.screen_input_enabled
-                    .load(std::sync::atomic::Ordering::Acquire)
-        })
-        .map(|h| (h.control_tx.clone(), h.screens.clone()));
-    let Some((tx, screens)) = tx else {
-        return Ok(());
-    };
-    if crate::client::send_screen_input_events(&tx, events, &screens, target)
-        .await
-        .is_err()
-    {
-        let mut clients = state.client.lock().unwrap();
-        let Some(connections) = clients.get_mut(label) else {
-            return Ok(());
-        };
-        if let Some(handle) = connections.handle.as_ref() {
-            if handle.control_tx.same_channel(&tx) {
-                handle.end("输入通道拥塞或已断开");
-                connections.cancel();
-            }
-        }
-        return Err("输入通道发送失败，会话已结束".into());
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn client_request_keyframe(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    session_id: Option<u32>,
-    stream_id: Option<u32>,
-    generation: Option<u32>,
-) -> Result<(), String> {
-    let owner = match session_id {
-        Some(id) => crate::remote_windows::owner(&state, window.label(), id)?,
-        None => window.label().to_owned(),
-    };
-    let guard = state.client.lock().unwrap();
-    if let Some(h) = guard
-        .get(&owner)
-        .and_then(|connections| connections.handle.as_ref())
-    {
-        if session_id.is_some_and(|id| id != h.session_id()) {
-            return Ok(());
-        }
-        let message = if let (Some(id), Some(generation)) = (stream_id, generation) {
-            let views = h.bridge.views.lock().unwrap();
-            if views.get(&id).is_some_and(|v| v.label != window.label())
-                || (window.label() != owner
-                    && !views.get(&id).is_some_and(|v| v.label == window.label()))
-            {
-                return Ok(());
-            }
-            drop(views);
-            vnt_proto::screen::wrap(
-                id,
-                generation,
-                vnt_proto::control::ControlMessage::RequestKeyframe,
-            )
-        } else {
-            vnt_proto::control::ControlMessage::RequestKeyframe
-        };
-        let _ = h.control_tx.try_send(message);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn client_screen_command(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    session_id: u32,
-    stream_id: u32,
-    revision: u64,
-    close: bool,
-) -> Result<(), String> {
-    let lane = state
-        .client
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .ok_or("子窗口不能切换屏幕")?
-        .input_lane
-        .clone();
-    let _guard = lane.lock().await;
-    let mut clients = state.client.lock().unwrap();
-    let connection = clients
-        .get_mut(window.label())
-        .filter(|c| std::sync::Arc::ptr_eq(&c.input_lane, &lane))
-        .ok_or("子窗口不能切换屏幕")?;
-    let handle = connection
-        .handle
-        .as_ref()
-        .filter(|h| h.session_id() == session_id)
-        .ok_or("会话已变化")?;
-    if !handle.control_available() {
-        return Err("控制连接恢复中，请稍后重试".into());
-    }
-    let screens = handle.screens.lock().unwrap();
-    if !screens.screens.iter().any(|s| s.stream_id == stream_id) {
-        return Err("屏幕已关闭".into());
-    }
-    let views = handle.bridge.views.lock().unwrap();
-    if views.contains_key(&stream_id) {
-        return Err("该屏幕已拆分或正在关闭".into());
-    }
-    if close
-        && screens
-            .screens
-            .iter()
-            .filter(|s| !views.contains_key(&s.stream_id))
-            .count()
-            <= 1
-    {
-        return Err("主窗口至少保留一个屏幕".into());
-    }
-    drop(views);
-    drop(screens);
-    #[cfg(any(windows, target_os = "macos"))]
-    connection.keyboard.take();
-    connection.keyboard_owner = None;
-    handle.reset_screen_input()?;
-    handle
-        .screen_input_enabled
-        .store(false, std::sync::atomic::Ordering::Release);
-    if let Err(error) =
-        handle
-            .control_tx
-            .try_send(vnt_proto::control::ControlMessage::ScreenCommand(
-                vnt_proto::pb::ScreenCommand {
-                    stream_id,
-                    revision,
-                    action: if close { 1 } else { 0 },
-                },
-            ))
-    {
-        handle
-            .screen_input_enabled
-            .store(true, std::sync::atomic::Ordering::Release);
-        return Err(error.to_string());
-    }
-    Ok(())
 }
 
 /// Credentials remain in memory, never in the window URL.
@@ -1020,30 +635,13 @@ pub async fn open_control_window(
             .insert(label.clone(), notice);
     }
     state
-        .window_params
-        .lock()
-        .unwrap()
-        .insert(label.clone(), params.clone());
-    state
         .client
         .lock()
         .unwrap()
         .insert(label.clone(), Default::default());
-    let result = tauri::WebviewWindowBuilder::new(
-        &app,
-        &label,
-        tauri::WebviewUrl::App("index.html?remote=1".into()),
-    )
-    .title(format!("{} · VNT Remote", params.host))
-    .inner_size(1280.0, 800.0)
-    .min_inner_size(800.0, 520.0)
-    // 自绘标题栏：连接信息合并进标题栏，与主窗口保持一致
-    .decorations(false)
-    .transparent(true)
-    .build();
+    let result = crate::gpui_viewer::open(app, label.clone(), params).await;
     if let Err(error) = result {
         state.resolution_notices.lock().unwrap().remove(&label);
-        state.window_params.lock().unwrap().remove(&label);
         if let Some(mut connection) = state.client.lock().unwrap().remove(&label) {
             connection.cancel();
         }
@@ -1052,37 +650,6 @@ pub async fn open_control_window(
     Ok(label)
 }
 
-#[tauri::command]
-pub fn control_window_params(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-) -> Result<ConnectParams, String> {
-    state
-        .window_params
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .cloned()
-        .ok_or("缺少连接参数".into())
-}
-
-#[tauri::command]
-pub fn client_send_sas(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    session_id: u32,
-) -> Result<(), String> {
-    let owner = crate::remote_windows::owner(&state, window.label(), session_id)?;
-    let clients = state.client.lock().unwrap();
-    let h = clients
-        .get(&owner)
-        .and_then(|c| c.handle.as_ref())
-        .filter(|h| h.session_id() == session_id)
-        .ok_or("远程连接已关闭")?;
-    h.send_sas()
-}
-
-/// The overlay owns its Win32 message loop on a dedicated native UI thread.
 #[tauri::command]
 pub async fn pick_screen_region(
     window: tauri::WebviewWindow,

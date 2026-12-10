@@ -653,6 +653,7 @@ bool vnt_render_write(void *p, const float *samples, size_t count) {
 @property NSMutableArray *events;
 @property NSRect area;
 @property BOOL overflow;
+@property BOOL relative;
 @end
 @implementation VNTKeyboard
 @end
@@ -671,8 +672,9 @@ void *vnt_keyboard_open(uintptr_t pointer) {
             __weak VNTKeyboard *weak = k;
             k.monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged) handler:^NSEvent *(NSEvent *event) {
                 VNTKeyboard *strong = weak; if (!strong) return event;
+                if (event.keyCode == 103) return event; // F11 toggles the local viewer's fullscreen mode.
                 [strong.lock lock]; BOOL active = keyboardActive(strong);
-                if (!active) { [strong.lock unlock]; return event; }
+                if (!active || (strong.relative && event.keyCode == 53)) { [strong.lock unlock]; return event; }
                 BOOL down = event.type == NSEventTypeKeyDown;
                 if (event.type == NSEventTypeFlagsChanged) {
                     NSEventModifierFlags mask = 0;
@@ -693,11 +695,11 @@ void *vnt_keyboard_open(uintptr_t pointer) {
         return (__bridge_retained void *)k;
     }
 }
-char *vnt_keyboard_read(void *p, int left, int top, int right, int bottom) {
+char *vnt_keyboard_read(void *p, int left, int top, int right, int bottom, bool relative) {
     @autoreleasepool {
         VNTKeyboard *k = (__bridge VNTKeyboard *)p; __block BOOL active = NO;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            [k.lock lock]; k.area = NSMakeRect(left,top,right-left,bottom-top); active = keyboardActive(k); [k.lock unlock];
+            [k.lock lock]; k.area = NSMakeRect(left,top,right-left,bottom-top); k.relative = relative; active = keyboardActive(k); [k.lock unlock];
         });
         [k.lock lock];
         NSDictionary *result = @{@"active":@(active),@"overflow":@(k.overflow || !k.monitor),@"events":[k.events copy]}; [k.events removeAllObjects];

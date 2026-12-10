@@ -76,6 +76,22 @@ describe('release download table', () => {
     expect(appendDownloadTable({ ...desktop, body }, android)).toBe(body);
   });
 
+  it('adds a macOS DMG ahead of the portable ZIP when available', () => {
+    const release = {
+      ...desktop,
+      body: appendDownloadTable(desktop),
+      assets: [
+        ...desktop.assets,
+        { name: 'vnt-remote-0.1.0-macos-arm64.dmg', url: 'https://example.com/macos.dmg' },
+      ],
+    };
+    const body = appendDownloadTable(release);
+    expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) | DMG 安装版 |');
+    expect(body.indexOf('https://example.com/macos.dmg')).toBeLessThan(
+      body.indexOf('https://example.com/macos.zip'),
+    );
+  });
+
   it('still rejects missing desktop artifacts', () => {
     expect(() => appendDownloadTable({ ...desktop, assets: [] }, android)).toThrow(
       'Expected one Windows 安装版 asset',

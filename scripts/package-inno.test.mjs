@@ -24,6 +24,7 @@ function makeRepositoryFixture() {
   write('vendor/vnt-core/LICENSE', 'vnt license');
   write('vendor/kvazaar/LICENSE', 'kvazaar license');
   write('vendor/opus/COPYING', 'opus license');
+  write('vendor/gpui/LICENSE-APACHE', 'GPUI license');
   return root;
 }
 

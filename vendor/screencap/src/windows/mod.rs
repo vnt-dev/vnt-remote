@@ -6,7 +6,6 @@ mod capture;
 pub use capture::*;
 mod graphics_capture;
 pub use graphics_capture::set_capture_border;
-pub use graphics_capture::set_capture_cursor;
 
 mod monitor;
 pub use monitor::*;

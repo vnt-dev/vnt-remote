@@ -15,6 +15,7 @@ const SCALES: [u32; 4] = [1000, 833, 667, 500];
 pub struct Target {
     pub fps: u32,
     pub kbps: u32,
+    pub peak_kbps: u32,
 }
 #[derive(Default)]
 struct InboxState {
@@ -23,17 +24,20 @@ struct InboxState {
     latest: Option<(pb::LinkFeedback, Instant)>,
 }
 #[derive(Default)]
-pub struct FeedbackInbox(Mutex<InboxState>, std::sync::atomic::AtomicU32);
+pub struct FeedbackInbox(Mutex<InboxState>, std::sync::atomic::AtomicU64);
 impl FeedbackInbox {
-    pub fn set_budget(&self, kbps: u32) {
+    pub fn set_budget(&self, budget: pb::TransportEstimate) {
         self.1.store(
-            kbps.clamp(100, 500_000),
+            (u64::from(budget.video_peak_kbps) << 32) | u64::from(budget.video_kbps),
             std::sync::atomic::Ordering::Release,
         );
     }
-    pub fn budget(&self) -> Option<u32> {
+    pub fn budget(&self) -> Option<pb::TransportEstimate> {
         let value = self.1.load(std::sync::atomic::Ordering::Acquire);
-        (value > 0).then_some(value)
+        (value > 0).then_some(pb::TransportEstimate {
+            video_kbps: value as u32,
+            video_peak_kbps: (value >> 32) as u32,
+        })
     }
     pub fn publish(&self, report: pb::LinkFeedback, now: Instant) -> bool {
         if !vnt_proto::validation::valid_link_feedback(&report) {
@@ -65,12 +69,14 @@ pub struct SendCongestion {
     target: Target,
     applied: Target,
     budget: u32,
+    budget_peak: u32,
     transport_budget: bool,
     fec_ratio: u32,
     scale: usize,
     speed: bool,
     sequence: u64,
     last_feedback: Option<Instant>,
+    last_held_frame: Option<Instant>,
     loss: Option<u32>,
     rtt_history: VecDeque<(Instant, u32)>,
     bad_streak: u32,
@@ -89,6 +95,7 @@ impl SendCongestion {
         let limits = Target {
             fps: fps.max(1),
             kbps: kbps.max(100),
+            peak_kbps: 0,
         };
         Self {
             background: false,
@@ -96,12 +103,14 @@ impl SendCongestion {
             target: limits,
             applied: limits,
             budget: limits.kbps,
+            budget_peak: 0,
             transport_budget: false,
             fec_ratio: 0,
             scale: 0,
             speed: false,
             sequence: 0,
             last_feedback: None,
+            last_held_frame: None,
             loss: None,
             rtt_history: VecDeque::new(),
             bad_streak: 0,
@@ -143,6 +152,11 @@ impl SendCongestion {
             target.kbps = target
                 .kbps
                 .min((self.limits.kbps * self.limits.fps.min(5) / self.limits.fps).max(100));
+        }
+        #[cfg(windows)]
+        {
+            let peak = self.budget_peak.min(target.kbps * 2) / 100 * 100;
+            target.peak_kbps = if peak > target.kbps { peak } else { 0 };
         }
         target
     }
@@ -209,15 +223,20 @@ impl SendCongestion {
     }
     /// Encoder payload share after connection-level redundancy reservation. Increasing the budget does
     /// not itself raise encoder targets; recovery still needs healthy feedback.
-    pub fn constrain_budget(&mut self, kbps: u32, now: Instant) {
+    pub fn constrain_budget(&mut self, budget: pb::TransportEstimate, now: Instant) {
         self.transport_budget = true;
-        self.budget = kbps.max(100).min(self.limits.kbps);
+        self.budget = budget.video_kbps.max(100).min(self.limits.kbps);
+        self.budget_peak = budget.video_peak_kbps.min(self.limits.kbps);
         if self.budget < self.target.kbps {
             self.target.kbps = self.budget;
             self.healthy_since = None;
             self.last_bitrate_change = Some(now);
             self.reason = "传输预算收缩";
         }
+    }
+    #[cfg(any(windows, test))]
+    pub fn on_unchanged_frame(&mut self, now: Instant) {
+        self.last_held_frame = Some(now);
     }
     pub fn on_feedback(&mut self, report: pb::LinkFeedback, now: Instant) {
         if report.sequence <= self.sequence || !vnt_proto::validation::valid_link_feedback(&report)
@@ -260,8 +279,13 @@ impl SendCongestion {
             .rtt_ms
             .zip(baseline)
             .map(|(r, b)| r.saturating_sub(b));
+        // Gap feedback can still describe the last idle interval while the
+        // first new frame is in flight. Actual packet loss and RTT still apply.
+        let intentionally_idle = self
+            .last_held_frame
+            .is_some_and(|held| now.saturating_duration_since(held) < Duration::from_secs(2));
         let severe = self.loss.is_some_and(|l| l >= 100)
-            || report.frame_gap_ms.is_some_and(|gap| gap >= 1000);
+            || (!intentionally_idle && report.frame_gap_ms.is_some_and(|gap| gap >= 1000));
         let bad = severe
             || (total >= 10 && self.loss.is_some_and(|l| l >= 30))
             || delta.zip(baseline).is_some_and(|(d, b)| d > 50.max(b / 2));
@@ -382,6 +406,22 @@ mod tests {
         assert!(c.target().fps < 144);
     }
     #[test]
+    fn a_deliberately_held_desktop_does_not_look_like_a_stalled_stream() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        let mut idle = report(1, 0, Some(5));
+        idle.received_frames = 0;
+        idle.received_bytes = 0;
+        idle.frame_gap_ms = Some(5000);
+        c.on_unchanged_frame(now);
+        c.on_feedback(idle.clone(), now + Duration::from_secs(1));
+        assert_eq!(c.target().kbps, 8000);
+
+        idle.sequence = 2;
+        c.on_feedback(idle, now + Duration::from_secs(3));
+        assert_eq!(c.target().kbps, 5600);
+    }
+    #[test]
     fn no_recovery_before_five_healthy_seconds_or_from_stale_feedback() {
         let now = Instant::now();
         let mut c = SendCongestion::new(8000, 30);
@@ -490,7 +530,13 @@ mod tests {
             c.on_feedback(f, now + Duration::from_secs(sequence));
             assert_eq!(c.target().kbps, 6400);
         }
-        c.constrain_budget(1000, now + Duration::from_secs(4));
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 1000,
+                video_peak_kbps: 0,
+            },
+            now + Duration::from_secs(4),
+        );
         assert_eq!(
             c.target().kbps,
             1000,
@@ -506,7 +552,13 @@ mod tests {
     fn healthy_tiers_recover_under_the_payload_budget_after_five_seconds() {
         let now = Instant::now();
         let mut c = SendCongestion::new(12000, 60);
-        c.constrain_budget(8000, now);
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 8000,
+                video_peak_kbps: 0,
+            },
+            now,
+        );
         c.scale = 2;
         c.speed = true;
         c.target.kbps = 8000;

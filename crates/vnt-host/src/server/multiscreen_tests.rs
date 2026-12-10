@@ -604,10 +604,9 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
         loop {
             let (id, _, s) = stats_rx.recv().await.unwrap();
             if id == 2 && s.applied_fps == 15 {
-                // Visibility restores submission cadence immediately while
-                // keeping the bitrate within the shared connection budget.
-                assert!(s.applied_bitrate_kbps > 0 && s.applied_bitrate_kbps <= 2000);
-                assert_eq!(s.applied_bitrate_kbps, s.target_bitrate_kbps);
+                // Feedback can change the target before the encoder applies it.
+                assert!((100..=2000).contains(&s.target_bitrate_kbps));
+                assert!((100..=2000).contains(&s.applied_bitrate_kbps));
                 break;
             }
         }

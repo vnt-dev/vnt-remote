@@ -2,6 +2,8 @@
 
 Status: implemented
 
+绝对坐标控制的显示来源和 Windows 采集光标策略由[单光标修复](../bug-fix/2026-12-10-absolute-cursor-source.md)接管。相对输入、形状缓存、可靠边界和输入租约继续适用。
+
 Mac 运行中的锁屏与权限轮询按用户要求由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)取消；启动授权、输入租约、可靠顺序和释放规则继续适用。
 
 ## Problem

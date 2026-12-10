@@ -412,7 +412,10 @@ pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, De
         }
         MessageType::TransportEstimate => {
             let estimate = pb::TransportEstimate::decode(body)?;
-            if !(100..=500_000).contains(&estimate.video_kbps) {
+            if !(100..=500_000).contains(&estimate.video_kbps)
+                || (estimate.video_peak_kbps != 0
+                    && !(estimate.video_kbps..=500_000).contains(&estimate.video_peak_kbps))
+            {
                 return Err(DecodeError::Mismatch);
             }
             ControlMessage::TransportEstimate(estimate)

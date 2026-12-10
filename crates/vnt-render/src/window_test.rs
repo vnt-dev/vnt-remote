@@ -219,6 +219,88 @@ fn qsv_rate_changes_keep_the_existing_hardware_decoder_and_gpu_import_alive() {
 }
 
 #[test]
+#[ignore = "requires Intel HEVC QSV with VBR and D3D11VA on the local adapter"]
+fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
+    use vnt_codec::{EncodeParams, QualityTier};
+    let codec = vnt_proto::Codec::Hevc;
+    let quality = QualityTier::Balanced;
+    let gpu = Gpu::new().unwrap();
+    let mut params = EncodeParams::new(1920, 1080, 30, 6006);
+    params.peak_bitrate_kbps = 7100;
+    let mut encoder = vnt_codec::create_encoder(codec, true).unwrap();
+    encoder.reconfigure(&params, quality).unwrap();
+    assert!(encoder.is_variable_bitrate(), "{}", encoder.name());
+    let mut decoder =
+        Decoder::new(codec.as_str(), params.width, params.height, true, &gpu).unwrap();
+    let stride = params.width as usize * 4;
+    let mut background = vec![0; stride * params.height as usize];
+    for (index, pixel) in background.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = index % (stride / 4);
+        let y = index / (stride / 4);
+        pixel.copy_from_slice(&[35 + (y / 17 + x / 31) as u8, 68 + (y / 11) as u8, 55, 255]);
+    }
+    let mut panel = vec![0; 960 * 540 * 4];
+    for (index, pixel) in panel.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = index % 960;
+        let y = index / 960;
+        let luminance = if y % 19 < 2 || (x % 11 <= 2 && y % 19 < 11) {
+            180
+        } else {
+            32
+        };
+        pixel.copy_from_slice(&[luminance, luminance, luminance, 255]);
+    }
+    let mut pixels = background.clone();
+    let mut decoded = 0;
+    let mut largest = 0;
+    let mut keyframes = Vec::new();
+    for frame in 0..360 {
+        if frame == 90 {
+            params.bitrate_kbps = 5600;
+            params.peak_bitrate_kbps = 6900;
+            let result = encoder.reconfigure(&params, quality).unwrap();
+            eprintln!("QSV VBR budget update: {result:?}");
+            assert!(encoder.is_variable_bitrate());
+        }
+        if frame == 330 {
+            encoder.force_keyframe().unwrap();
+        }
+        pixels.copy_from_slice(&background);
+        let x = 96 + frame % 60 * 10;
+        for (row, source) in panel.as_chunks::<{ 960 * 4 }>().0.iter().enumerate() {
+            let start = (row + 120) * stride + x * 4;
+            pixels[start..start + source.len()].copy_from_slice(source);
+        }
+        let mut packets = Vec::new();
+        encoder
+            .encode(&pixels, frame as u64 * 1000 / 30, &mut packets)
+            .unwrap();
+        assert!(encoder.is_variable_bitrate(), "{}", encoder.name());
+        assert_eq!(packets.len(), 1, "lookahead or dropped input at {frame}");
+        let packet = packets.pop().unwrap();
+        if packet.keyframe {
+            keyframes.push(frame);
+        }
+        assert!(packet.data.len() * 8 <= params.peak_bitrate_kbps as usize * 100);
+        largest = largest.max(packet.data.len());
+        for result in decoder.decode(&packet.data, packet.pts_ms as u32).unwrap() {
+            assert_ne!(result.info.hardware, 0);
+            gpu.probe_import(Arc::new(result)).unwrap();
+            decoded += 1;
+        }
+    }
+    for result in decoder.flush().unwrap() {
+        assert_ne!(result.info.hardware, 0);
+        gpu.probe_import(Arc::new(result)).unwrap();
+        decoded += 1;
+    }
+    assert_eq!(decoded, 360);
+    // A driver may require a new sequence at a rate change.
+    assert!(matches!(keyframes.as_slice(), [0, 330] | [0, 90, 330]));
+    eprintln!("QSV VBR: decoded and imported {decoded} frames, keyframes {keyframes:?}, largest payload {largest} bytes");
+}
+
+#[test]
 #[ignore = "opens a moving capture stimulus; requires vendor encoder and D3D11VA"]
 fn capture_vendor_encode_decode_present_and_color() {
     use std::time::Instant;

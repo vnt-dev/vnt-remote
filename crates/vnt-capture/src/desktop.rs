@@ -454,8 +454,12 @@ fn capture(
             }
         }
         let captured_at = Instant::now();
+        #[cfg(windows)]
+        let native = crate::next_windows_frame(&mut grabber, &monitor, secure);
+        #[cfg(target_os = "macos")]
+        let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]
-        let native = match grabber.next_native_frame() {
+        let native = match native {
             Ok(native) => native,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 pace(tx, &mut pacer, captured_at);

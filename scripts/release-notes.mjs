@@ -6,13 +6,16 @@ export function appendDownloadTable(release, androidRelease) {
   const platforms = [
     ['Windows', 'x64', '安装版', /-windows-x64-setup\.exe$/i],
     ['Windows', 'x64', '免安装版', /-windows-x64-portable\.zip$/i],
+    ['macOS 14+', 'Apple Silicon (arm64)', 'DMG 安装版', /-macos-arm64\.dmg$/i, true],
     ['macOS 14+', 'Apple Silicon (arm64)', '免安装版', /-macos-arm64-portable\.app\.zip$/i],
   ];
-  const rows = platforms.map(([system, arch, edition, pattern]) => {
+  const rows = [];
+  for (const [system, arch, edition, pattern, optional] of platforms) {
     const matches = release.assets.filter((asset) => pattern.test(asset.name));
+    if (optional && matches.length === 0) continue;
     if (matches.length !== 1) throw new Error(`Expected one ${system} ${edition} asset`);
-    return `| ${system} | ${arch} | ${edition} | [下载](${matches[0].url}) |`;
-  });
+    rows.push(`| ${system} | ${arch} | ${edition} | [下载](${matches[0].url}) |`);
+  }
   if (androidRelease && !androidRelease.draft && androidRelease.published_at) {
     for (const asset of androidRelease.assets) {
       const match = /^VNTRemote-(arm64-v8a|x86_64)-release\.apk$/i.exec(asset.name);

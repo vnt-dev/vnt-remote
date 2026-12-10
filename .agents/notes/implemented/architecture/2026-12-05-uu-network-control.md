@@ -2,6 +2,8 @@
 
 Status: implemented
 
+原始 UDP 报文开销的实测方式和视频峰值预算见 [桌面画质与发帧延迟](2026-12-10-bounded-desktop-rate-control.md)。
+
 Windows 服务预算转发、满媒体队列时的控制派发与 MF 码率回读由[低码率修复](../bug-fix/2026-12-09-windows-media-budget.md)补足；联合预算和外部反馈信任边界保持原义。
 
 Windows 混合模式的发送队列恢复唤醒由[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)补足；本篇的连接预算与公平准入约束继续有效。

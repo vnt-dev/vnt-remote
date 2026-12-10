@@ -13,6 +13,7 @@ struct Params {
     height: u32,
     fps: u32,
     kbps: u32,
+    peak_kbps: u32,
     gop: u32,
     quality: u32,
 }
@@ -33,11 +34,12 @@ unsafe extern "C" {
     fn vnt_encoder_adapter_count() -> u32;
     fn vnt_encoder_destroy(encoder: *mut c_void);
     fn vnt_encoder_name(encoder: *mut c_void) -> *const c_char;
+    fn vnt_encoder_is_vbr(encoder: *mut c_void) -> i32;
     fn vnt_encoder_identity(encoder: *mut c_void) -> *const c_char;
     fn vnt_encoder_stages(encoder: *mut c_void, stages: *mut EncodeStages);
     fn vnt_encoder_device(encoder: *mut c_void) -> *mut c_void;
     fn vnt_texture_device(texture: *mut c_void) -> *mut c_void;
-    fn vnt_encoder_bitrate(encoder: *mut c_void, kbps: u32) -> i32;
+    fn vnt_encoder_bitrate(encoder: *mut c_void, kbps: u32, peak_kbps: u32) -> i32;
     fn vnt_encoder_encode(
         encoder: *mut c_void,
         texture: *mut c_void,
@@ -103,6 +105,7 @@ impl NativeEncoder {
             height: params.height,
             fps: params.fps,
             kbps: params.bitrate_kbps,
+            peak_kbps: params.peak_bitrate_kbps,
             gop: params.gop,
             quality: quality as u32,
         };
@@ -221,6 +224,9 @@ impl VideoEncoder for NativeEncoder {
     fn name(&self) -> &str {
         &self.name
     }
+    fn is_variable_bitrate(&self) -> bool {
+        unsafe { vnt_encoder_is_vbr(self.handle.as_ptr()) != 0 }
+    }
     fn runtime_capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             gpu_transform: true,
@@ -251,7 +257,13 @@ impl VideoEncoder for NativeEncoder {
             && params.gop == self.params.gop
             && quality == self.quality
         {
-            match unsafe { vnt_encoder_bitrate(self.handle.as_ptr(), params.bitrate_kbps) } {
+            match unsafe {
+                vnt_encoder_bitrate(
+                    self.handle.as_ptr(),
+                    params.bitrate_kbps,
+                    params.peak_bitrate_kbps,
+                )
+            } {
                 0 => {
                     self.params = *params;
                     return Ok(ReconfigureResult::Applied);
@@ -380,7 +392,13 @@ fn open_backend_for_source(
         Backend::Mf => Box::new(mf::MfEncoder::new(codec)?),
         Backend::Software => super::create_encoder(codec, false)?,
     };
-    encoder.reconfigure(params, quality)?;
+    encoder.reconfigure(
+        &EncodeParams {
+            peak_bitrate_kbps: 0,
+            ..*params
+        },
+        quality,
+    )?;
     Ok((encoder, false))
 }
 
@@ -391,6 +409,7 @@ pub struct WindowsEncoder {
     quality: QualityTier,
     attempted_capture: usize,
     stream_restarted: bool,
+    vbr_failed: bool,
 }
 impl WindowsEncoder {
     pub fn new(codec: vnt_proto::Codec) -> Self {
@@ -401,6 +420,7 @@ impl WindowsEncoder {
             quality: QualityTier::Speed,
             attempted_capture: 0,
             stream_restarted: false,
+            vbr_failed: false,
         }
     }
 
@@ -474,11 +494,20 @@ impl WindowsEncoder {
             QualityTier,
         ) -> Result<OpenedEncoder, EncodeError>,
     ) -> Result<ReconfigureResult, EncodeError> {
+        let mut requested = *params;
+        if self.vbr_failed {
+            requested.peak_bitrate_kbps = 0;
+        }
+        let params = &requested;
         params.validate()?;
         let Some(active) = &mut self.active else {
             return self.select_with(params, quality, true, open);
         };
-        match active.encoder.reconfigure(params, quality) {
+        let mut effective = *params;
+        if active.backend != Backend::Native {
+            effective.peak_bitrate_kbps = 0;
+        }
+        match active.encoder.reconfigure(&effective, quality) {
             Ok(result) => {
                 self.params = Some(*params);
                 self.quality = quality;
@@ -532,8 +561,15 @@ impl WindowsEncoder {
             QualityTier,
         ) -> Result<OpenedEncoder, EncodeError>,
     ) -> Result<(), EncodeError> {
-        let params = self.params.ok_or(EncodeError::Unsupported)?;
-        self.select_with(&params, self.quality, false, open)?;
+        let mut params = self.params.ok_or(EncodeError::Unsupported)?;
+        let failed_vbr = self.is_variable_bitrate();
+        if failed_vbr {
+            self.vbr_failed = true;
+            params.peak_bitrate_kbps = 0;
+        }
+        // Failure in VBR first retries the same codec through the native CBR
+        // path. A second native failure follows the existing MF/software chain.
+        self.select_with(&params, self.quality, failed_vbr, open)?;
         self.stream_restarted = true;
         Ok(())
     }
@@ -554,6 +590,11 @@ impl VideoEncoder for WindowsEncoder {
             .map_or("Windows 硬件编码（等待配置）", |a| {
                 a.encoder.name()
             })
+    }
+    fn is_variable_bitrate(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.encoder.is_variable_bitrate())
     }
     fn fallback_reason(&self) -> &str {
         match self.active.as_ref().map(|a| a.backend) {
@@ -666,7 +707,9 @@ impl VideoEncoder for WindowsEncoder {
                 log::warn!(
                     "Vendor/shared GPU path failed: {error}; explicit CPU readback fallback"
                 );
-                self.recover_with(&mut open_backend)?;
+                self.recover_with(&mut |backend, codec, params, quality| {
+                    open_backend_for_source(backend, codec, params, quality, device)
+                })?;
                 Ok(false)
             }
             other => other,

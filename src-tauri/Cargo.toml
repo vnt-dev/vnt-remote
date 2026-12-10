@@ -37,9 +37,13 @@ vnt-clip = { workspace = true }
 vnt-audio = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+gpui = { version = "=0.3.0", default-features = false }
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_HiDpi"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+gpui_renderer_d3d11 = "=0.3.0"
 
 [features]
 default = []
@@ -53,3 +57,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 vnt-macos = { path = "../crates/vnt-macos" }
+gpui_platform_apple = { version = "=0.3.0", features = ["runtime_shaders"] }
+gpui_platform_macos = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+objc2 = "0.6"

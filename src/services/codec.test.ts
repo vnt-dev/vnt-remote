@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { remoteDisplay } from './remote';
+import { api } from './api';
 import { probeCodecSupport, supportedHardwareCodecList, videoFormatAvailability } from './codec';
-vi.mock('./remote', () => ({ remoteDisplay: { capabilities: vi.fn() } }));
+vi.mock('./api', () => ({ api: { videoCapabilities: vi.fn() } }));
 afterEach(() => vi.unstubAllGlobals());
 describe('native decoder negotiation', () => {
   it('advertises actual hardware and software capabilities separately', async () => {
-    vi.mocked(remoteDisplay.capabilities).mockResolvedValue([
+    vi.mocked(api.videoCapabilities).mockResolvedValue([
       { codec: 'h264', hardware: true, software: true },
       { codec: 'hevc', hardware: false, software: true },
       { codec: 'av1', hardware: false, software: false },

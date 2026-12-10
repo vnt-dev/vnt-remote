@@ -45,7 +45,7 @@ jobs:
             gh repo view "$RELEASE_REPOSITORY" >/dev/null
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 Inno Setup 安装版与免安装版；macOS 14+ Apple Silicon 免安装 app.zip。macOS 使用本地签名，首次启动与授权步骤见使用文档。协议 v4，主控与被控须一起升级，不兼容 v3。'
+            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装版与免安装版。macOS 14+ Apple Silicon 提供 DMG 安装版与 app.zip 免安装版。macOS 使用本地签名，首次启动与授权步骤见使用文档。仍使用协议 v3 的两端需一起升级到协议 v4。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
   windows:
@@ -157,8 +157,12 @@ jobs:
       - name: Validate release version
         run: node scripts/prepare-release.mjs --portable
       - run: npm run build:portable
-      - name: Upload macOS portable bundle
-        run: gh release upload "$RELEASE_TAG" target/release/bundle/portable/*-macos-arm64-portable.app.zip --repo "$RELEASE_REPOSITORY" --clobber
+      - name: Upload macOS DMG and portable ZIP
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            target/release/bundle/portable/*-macos-arm64.dmg \
+            target/release/bundle/portable/*-macos-arm64-portable.app.zip \
+            --repo "$RELEASE_REPOSITORY" --clobber
 
   release-notes:
     needs: [windows, macos]

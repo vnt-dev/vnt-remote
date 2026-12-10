@@ -1,5 +1,4 @@
 #include "metal.hpp"
-extern "C" bool vnt_video_layer_hdr_supported(void *layer);
 
 // The queue is shared with the decoder's copy pass. All commits are ordered.
 static const char *shader=R"(
@@ -131,7 +130,7 @@ struct MetalPainter {
         }
         std::copy(value->rect,value->rect+4,cursor_rect);
     }
-    void draw(id<MTLCommandBuffer> command,id<MTLTexture> target,const VntFrameInfo *f,const VntViewport &v) {
+    void draw(id<MTLCommandBuffer> command,id<MTLTexture> target,const VntFrameInfo *f,const VntViewport &v,bool upload_frame=true) {
         auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture=target;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -143,7 +142,7 @@ struct MetalPainter {
         try {
             size_t w=std::min(v.width,v.window_width>v.x?v.window_width-v.x:0),h=std::min(v.height,v.window_height>v.y?v.window_height-v.y:0);
             if(f && w && h) {
-                upload(*gpu,*f,image);
+                if(upload_frame) upload(*gpu,*f,image);
                 bool ten=(f->format==2 || f->format==3 || f->format==7 || f->format==8),pair=f->format==1 || f->format==2 || f->format==4 || f->format==7;
                 float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
                 float params[20]={float(f->crop_x)/f->texture_width,float(f->crop_y)/f->texture_height,
@@ -209,7 +208,6 @@ struct MetalDisplay {
         auto state=completion;auto device=gpu;uint64_t seq=sequence+1;
         std::lock_guard<std::mutex> lock(gpu->mutex);
         auto command=[gpu->queue commandBuffer];metal_check(command!=nil,"Cannot create Metal command buffer");
-        painter.hdr_display=vnt_video_layer_hdr_supported((__bridge void *)layer);
         painter.draw(command,drawable.texture,frame,v);
         [command presentDrawable:drawable];
         [command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
@@ -225,6 +223,40 @@ struct MetalDisplay {
 
 extern "C" void *vnt_gpu_create(char *error,size_t size) {
     @autoreleasepool {try {return new MetalHandle(std::make_shared<MetalDevice>());}catch(const std::exception &e){metal_error(error,size,e.what());return nullptr;}}
+}
+extern "C" void *vnt_gpu_from_metal(void *device, void *queue, char *error, size_t size) {
+    @autoreleasepool {
+        try {
+            return new MetalHandle(std::make_shared<MetalDevice>((__bridge id<MTLDevice>)device, (__bridge id<MTLCommandQueue>)queue));
+        } catch (const std::exception &e) { metal_error(error, size, e.what()); return nullptr; }
+    }
+}
+extern "C" void *vnt_gpu_metal_painter_create(void *raw, char *error, size_t size) {
+    @autoreleasepool {
+        try {
+            return new MetalPainter(*static_cast<MetalHandle *>(raw), MTLPixelFormatBGRA8Unorm);
+        } catch (const std::exception &e) { metal_error(error, size, e.what()); return nullptr; }
+    }
+}
+extern "C" void vnt_gpu_metal_painter_destroy(void *raw) {
+    @autoreleasepool { delete static_cast<MetalPainter *>(raw); }
+}
+extern "C" int vnt_gpu_metal_paint(void *raw, void *command, void *target, const VntFrameInfo *frame,
+                                   bool upload_frame, const VntViewport *viewport, const VntCursor *cursor,
+                                   char *error, size_t size) {
+    @autoreleasepool {
+        try {
+            auto &painter = *static_cast<MetalPainter *>(raw);
+            auto texture = (__bridge id<MTLTexture>)target;
+            metal_check(texture.pixelFormat == MTLPixelFormatBGRA8Unorm, "Unexpected GPUI drawable format");
+            // Metal retains the old textures for submitted commands. New software
+            // frames get fresh storage so CPU uploads cannot overwrite those commands.
+            if (upload_frame && !frame->hardware) painter.image = {};
+            painter.cursor(cursor);
+            painter.draw((__bridge id<MTLCommandBuffer>)command, texture, frame, *viewport, upload_frame);
+            return 0;
+        } catch (const std::exception &e) { metal_error(error, size, e.what()); return -1; }
+    }
 }
 extern "C" void vnt_gpu_destroy(void *raw) {delete static_cast<MetalHandle *>(raw);}
 extern "C" int vnt_gpu_lost(void *raw,int invalidate) {auto gpu=*static_cast<MetalHandle *>(raw);if(invalidate)gpu->lost=true;return gpu->lost;}

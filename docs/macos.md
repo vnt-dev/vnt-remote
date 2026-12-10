@@ -1,14 +1,15 @@
-# macOS 免安装版
+# macOS 安装与使用
 
 支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端须一起升级到兼容的当前版本。
 
 ## 下载与运行
 
-下载 `vnt-remote-<version>-macos-arm64-portable.app.zip`，解压后双击 `vnt-remote.app` 即可运行，无需安装器或系统服务。可将应用保留在自己的固定目录；不要在压缩包内运行。首次打开可能需要在「系统设置 → 隐私与安全性」中允许打开这个应用。
+- **DMG 安装版**。打开 `vnt-remote-<version>-macos-arm64.dmg`，将 `vnt-remote.app` 拖入映像内的「应用程序（Applications）」快捷方式，再从应用程序目录打开。
+- **ZIP 免安装版**。解压 `vnt-remote-<version>-macos-arm64-portable.app.zip`，将 `vnt-remote.app` 放在固定目录后打开。
 
 当前使用 ad-hoc 本地签名，未经过 Apple Developer ID 签名或公证。Gatekeeper 可能阻止来自浏览器的下载；确认发布来源后，按系统提供的「仍要打开」流程操作。如果系统没有提供允许入口，不要关闭系统全局安全保护。正式分发可通过 Tauri 的 `APPLE_SIGNING_IDENTITY` 和公证环境变量配置正式证书；本地构建不需要这些凭据。
 
-关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口；选择「退出」或使用应用退出菜单将断开连接并停止本机被控。更新时先退出，再下载新压缩包替换 `.app`。
+关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。更新时先退出，再下载新版 DMG 或 ZIP 以替换 `.app`。
 
 ## 首次授权
 
@@ -69,7 +70,7 @@ npm run build:portable
 
 `npm run tauri dev` 仍可用于界面热更新，但它直接运行 `target/debug/vnt-remote`，没有完整的 `.app` 身份；系统可能无法将屏幕录制权限关联到 vnt-remote，权限测试请使用上述应用包。
 
-产物位于 `target/release/bundle/portable/`。只生成 `.app.zip`，不生成 DMG、PKG 或自动更新安装包。构建脚本校验签名后使用 `ditto --keepParent --sequesterRsrc` 打包，保留应用结构和元数据。
+产物位于 `target/release/bundle/portable/`。构建脚本校验应用签名后，将同一个 `.app` 封装为可拖拽安装的 DMG 和免安装 ZIP。DMG 使用 `hdiutil`，ZIP 使用 `ditto --keepParent --sequesterRsrc` 保留应用结构和元数据。
 
 ## 验证
 
@@ -88,17 +89,11 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo test -p vnt-remote --lib --locked
 VNT_TEST_NATIVE_GPU=1 bash scripts/test-macos-native.sh
 cargo test -p vnt-capture --test desktop_idle -- --ignored --test-threads=1
 
-# 交互桌面：打开合成视频窗口，验证提交率及隐藏恢复，全程无音频
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_display_probe --features custom-protocol --locked
-
-# 交互桌面：生产连接/原生绑定/关闭路径的静音本机 TCP 与混合会话回归
-VNT_VIDEO_TRACE_DIR=target/macos-session-trace MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release -p vnt-remote --example macos_session_probe --features custom-protocol --locked
-
-# 交互桌面：快速验证后台输入检查与主线程视口更新的锁顺序，不测持续帧率
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_session_probe --features custom-protocol --locked -- --input-only
+# 交互桌面：为 GPUI 客户端提供静音合成视频流
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release -p vnt-remote --example android_fixture --locked
 ```
 
-`macos_display_probe` 使用正常 AppKit 事件循环，在独立线程投递合成 H.264 帧；Retina 窗口可见、隐藏恢复、全屏和返回窗口阶段分别要求解码至少 150 帧、提交比例至少 98%。它不采集屏幕、不连接网络，也不读取应用配置。`macos_session_probe` 复用生产连接、原生视图绑定和关闭函数，以静音合成本机服务测试固定 60 秒的 TCP/混合连接，再测试全屏往返、重复关闭及绑定与关闭竞争；关闭期间检测主线程响应。并发输入回归同时调用后台输入归属和主线程 `video_viewport`，每轮至少 100 次输入、20 次有效视口更新，1 秒响应期限不变；`--input-only` 仅运行这两轮并发回归。它使用临时配置和空剪贴板实现。持续帧率回归使用 release 构建，避免未优化的合成图生成限制供帧。人工验证完整客户端的 `android_fixture` 默认关闭音频生成，优先使用硬件编码，并输出现有的视频发送诊断；帧率由连接协商，合成源与真实采集复用相同的绝对截止时间调度器。
+打开打包的客户端连接合成流，分别验证 TCP 与混合传输模式。拖动标题栏、最大化及还原、F11 往返、最小化及恢复。打开右侧详情，检查视频区域位置和尺寸，并导出性能统计。最后重复连接和关闭，在 Retina 窗口和外接屏上检查输入坐标。完整客户端使用 GPUI 的窗口和 Metal drawable，与手动连接路径相同。`android_fixture` 默认关闭音频生成，优先使用硬件编码，帧率由连接协商。
 
 原生剪贴板提供器回归测试使用私有测试粘贴板，不请求权限、抓屏或修改系统剪贴板：
 

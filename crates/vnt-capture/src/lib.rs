@@ -5,7 +5,7 @@
 //! - 捕获循环在专用线程运行，直接向独立订阅发布共享 BGRA 帧
 //!   ——帧到达、取消信号都直接唤醒消费方，无固定轮询间隔
 //!
-//! 捕获后端优先级：DXGI → Graphics(WGC) → GDI，取第一个实际可用后端。
+//! 捕获后端优先级：DXGI → Graphics(WGC) → GDI。共享画面不包含系统光标。
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -392,8 +392,16 @@ fn open_grabber_for(monitor: &Monitor, secure: bool) -> Result<ScreenGrabber, Ca
     // WGC cannot access a secure desktop. Both DXGI and GDI run on the input
     // desktop already bound by the SYSTEM agent; GDI also covers drivers that
     // cannot duplicate that desktop after an RDP disconnect.
+    open_windows_grabber(monitor, capture_backends(secure))
+}
+
+#[cfg(windows)]
+fn open_windows_grabber(
+    monitor: &Monitor,
+    backends: &[CaptureType],
+) -> Result<ScreenGrabber, CaptureError> {
     try_capture_backends(
-        capture_backends(secure),
+        backends,
         |ty| ScreenGrabber::new(monitor, ty).map_err(|e| CaptureError::Create(e.to_string())),
         |grabber| {
             match grabber.next_native_frame() {
@@ -415,6 +423,27 @@ fn open_grabber_for(monitor: &Monitor, secure: bool) -> Result<ScreenGrabber, Ca
             }
         },
     )
+}
+
+#[cfg(windows)]
+fn next_windows_frame(
+    grabber: &mut ScreenGrabber,
+    monitor: &Monitor,
+    secure: bool,
+) -> std::io::Result<Option<Arc<NativeFrame>>> {
+    let frame = grabber.next_native_frame()?;
+    if frame.is_some() && grabber.cursor_embedded() {
+        // DXGI can return a bitmap that already includes the pointer. Switch
+        // before publishing those pixels so subscribers can choose their cursor.
+        let cursor_free = if secure {
+            &[CaptureType::Gdi][..]
+        } else {
+            &[CaptureType::Graphics, CaptureType::Gdi][..]
+        };
+        *grabber = open_windows_grabber(monitor, cursor_free).map_err(std::io::Error::other)?;
+        return grabber.next_native_frame();
+    }
+    Ok(frame)
 }
 
 #[cfg(windows)]
@@ -712,8 +741,16 @@ fn capture_loop(
 
         // 缓冲区按显示器当前尺寸分配（分辨率变化后自动扩容重试）
         let need = mw as usize * mh as usize * 4;
+        #[cfg(windows)]
+        let native = next_windows_frame(
+            &mut grabber,
+            &monitor,
+            SECURE_DESKTOP.load(Ordering::Acquire),
+        );
+        #[cfg(target_os = "macos")]
+        let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]
-        let native = match grabber.next_native_frame() {
+        let native = match native {
             Ok(native) => native,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 pacer.wait(tx, target_fps.load(Ordering::Relaxed), t_frame_start);
@@ -897,4 +934,4 @@ mod lifecycle_tests {
 mod cursor;
 pub use cursor::{CursorObserver, CursorSample};
 mod cursor_image;
-pub use cursor_image::{embed_cursor, CursorImageObserver, CursorLease};
+pub use cursor_image::{embed_cursor, CursorImageObserver};

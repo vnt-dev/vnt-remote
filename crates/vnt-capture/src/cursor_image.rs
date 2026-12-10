@@ -1,36 +1,9 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use vnt_proto::pb;
 
-// A shared WGC source disables its embedded pointer only while every consumer
-// has negotiated composition. Drop restores the default even after an error.
-static USERS: Mutex<(usize, usize)> = Mutex::new((0, 0));
-pub struct CursorLease(bool);
-impl CursorLease {
-    pub fn new(composites: bool) -> Self {
-        let mut users = USERS.lock().unwrap();
-        users.0 += 1;
-        if !composites {
-            users.1 += 1;
-        }
-        #[cfg(windows)]
-        screencap::set_capture_cursor(users.1 != 0);
-        Self(composites)
-    }
-}
-impl Drop for CursorLease {
-    fn drop(&mut self) {
-        let mut users = USERS.lock().unwrap();
-        users.0 -= 1;
-        if !self.0 {
-            users.1 -= 1;
-        }
-        #[cfg(windows)]
-        screencap::set_capture_cursor(users.0 == 0 || users.1 != 0);
-    }
-}
 pub struct CursorImageObserver(Arc<AtomicBool>);
 impl Drop for CursorImageObserver {
     fn drop(&mut self) {

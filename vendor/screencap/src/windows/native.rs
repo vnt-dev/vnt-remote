@@ -1,7 +1,7 @@
 //! Immutable D3D11 capture copies. Only CPU consumers request a readback.
 use std::{
     io,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, OnceLock},
 };
 use windows::{
     core::Interface, Graphics::Capture::Direct3D11CaptureFrame, Win32::Graphics::Direct3D11::*,
@@ -17,6 +17,7 @@ pub struct NativeFrame {
     shared: Option<SharedTexture>,
     held: Mutex<Option<CaptureLease>>,
     pixels: OnceLock<Result<Vec<u8>, String>>,
+    content_id: u64,
     pub format: i32,
     pub width: u32,
     pub height: u32,
@@ -52,6 +53,8 @@ impl Drop for CaptureLease {
 unsafe impl Send for NativeFrame {}
 unsafe impl Sync for NativeFrame {}
 impl NativeFrame {
+    /// Identity of these pixels, independent of the pool slot that stores them.
+    pub fn content_id(&self) -> u64 { self.content_id }
     /// Borrowed ID3D11Texture2D; retain this frame for the duration of submission.
     pub fn is_hdr(&self) -> bool { self.format == 10 }
     pub fn texture_ptr(&self) -> *mut std::ffi::c_void {
@@ -239,6 +242,7 @@ impl NativePool {
                     shared,
                     held: Mutex::new(None),
                     pixels: OnceLock::new(),
+                    content_id: 0,
                     format: desc.Format.0,
                     width: desc.Width,
                     height: desc.Height,
@@ -253,6 +257,8 @@ impl NativePool {
             context.End(&frame.query);
             context.Flush();
             drop(_guard);
+            static NEXT_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
+            frame.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
             let frame = self.slots[index].clone();
             self.latest = Some(frame.clone());
             Ok(frame)

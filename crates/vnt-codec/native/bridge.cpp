@@ -59,7 +59,7 @@ struct Encoder {
         if(p.hdr && codec!=2)throw std::runtime_error("HDR requires HEVC");
         packed_hdr444=p.hdr && p.full_chroma && desc.VendorId==0x8086;
         if(p.full_chroma && (codec!=2 || (desc.VendorId!=0x10de && !packed_hdr444)))throw std::runtime_error("HEVC 4:4:4 input unavailable on this backend");
-        if(desc.VendorId==0x8086){name="QSV / VPL D3D11";backend=qsv(device.Get(),p,codec);}
+        if(desc.VendorId==0x8086){name="QSV / VPL D3D11";backend=qsv(device.Get(),p,codec);if(backend->variable_bitrate())name+=" (VBR)";}
         else if(desc.VendorId==0x10de){name="NVENC D3D11";backend=nvenc(device.Get(),p,codec);}
         else if(desc.VendorId==0x1002){name="AMF D3D11";backend=amf_encoder(device.Get(),p,codec);}
         else throw std::runtime_error("Capture adapter has no native vendor encoder");
@@ -205,11 +205,12 @@ unsigned vnt_encoder_adapter_count(){
 }
 void vnt_encoder_destroy(void *encoder){delete static_cast<Encoder *>(encoder);}
 const char *vnt_encoder_name(void *encoder){return static_cast<Encoder *>(encoder)->name.c_str();}
+int vnt_encoder_is_vbr(void *encoder){return static_cast<Encoder *>(encoder)->backend->variable_bitrate();}
 const char *vnt_encoder_identity(void *encoder){return static_cast<Encoder *>(encoder)->identity.c_str();}
 void vnt_encoder_stages(void *encoder,EncodeStages *stages){*stages=static_cast<Encoder *>(encoder)->stages;}
 void *vnt_encoder_device(void *encoder){return static_cast<Encoder *>(encoder)->device.Get();}
 void *vnt_texture_device(void *texture){ComPtr<ID3D11Device> device;static_cast<ID3D11Texture2D *>(texture)->GetDevice(&device);return device.Get();}
-int vnt_encoder_bitrate(void *encoder,uint32_t kbps){int applied=1;int status=checked([&]{auto e=static_cast<Encoder *>(encoder);if(e->backend->bitrate(kbps)){e->params.kbps=kbps;applied=0;}});return status<0?status:applied;}
+int vnt_encoder_bitrate(void *encoder,uint32_t kbps,uint32_t peak_kbps){int applied=1;int status=checked([&]{auto e=static_cast<Encoder *>(encoder);if(e->backend->bitrate(kbps,peak_kbps)){e->params.kbps=kbps;e->params.peak_kbps=peak_kbps;applied=0;}});return status<0?status:applied;}
 int vnt_encoder_encode(void *encoder,void *texture,void *capture_handle,const uint32_t *crop,const uint8_t *pixels,size_t size,uint64_t pts,int key,const uint8_t **data,size_t *length,uint64_t *out_pts,int *out_key){
     return checked([&]{auto e=static_cast<Encoder *>(encoder);
         e->packet=texture?e->encode(static_cast<ID3D11Texture2D *>(texture),RECT{LONG(crop[0]),LONG(crop[1]),LONG(crop[0]+crop[2]),LONG(crop[1]+crop[3])},pts,key!=0,capture_handle):e->encode_cpu(pixels,size,pts,key!=0);

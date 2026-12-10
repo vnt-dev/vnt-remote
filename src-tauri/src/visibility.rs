@@ -25,44 +25,6 @@ fn viewed_streams(
     visible
 }
 
-/// Reports what is painted, independently of the host's input ownership.
-#[tauri::command]
-pub fn client_view_screen(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    session_id: u32,
-    stream_id: u32,
-    generation: u32,
-) -> Result<(), String> {
-    let owner = crate::remote_windows::owner(&state, window.label(), session_id)?;
-    if !crate::remote_windows::owns(&state, window.label(), &owner, session_id, stream_id) {
-        return Err("屏幕不属于此窗口".into());
-    }
-    let clients = state.client.lock().unwrap();
-    let handle = clients
-        .get(&owner)
-        .and_then(|c| c.handle.as_ref())
-        .filter(|h| h.session_id() == session_id)
-        .ok_or("会话已变化")?;
-    if !handle
-        .screens
-        .lock()
-        .unwrap()
-        .screens
-        .iter()
-        .any(|s| s.stream_id == stream_id && s.generation == generation)
-    {
-        return Err("屏幕已变化".into());
-    }
-    handle
-        .visibility
-        .lock()
-        .unwrap()
-        .reports
-        .insert(window.label().to_owned(), stream_id);
-    Ok(())
-}
-
 pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_millis(200));
@@ -71,18 +33,7 @@ pub fn start(app: tauri::AppHandle) {
             timer.tick().await;
             // Native calls must run outside application locks: Windows can dispatch
             // lifecycle events while retrieving window state.
-            let minimized = app
-                .webview_windows()
-                .into_iter()
-                .map(|(label, window)| {
-                    (
-                        label,
-                        window.is_minimized().unwrap_or(false)
-                            || !window.is_visible().unwrap_or(true),
-                    )
-                })
-                .collect::<HashMap<_, _>>();
-            crate::video::visibility(&app, &minimized);
+            let minimized = crate::gpui_viewer::visibility();
             let state = app.state::<crate::AppState>();
             let clients = state.client.lock().unwrap();
             for (owner, connection) in clients.iter() {

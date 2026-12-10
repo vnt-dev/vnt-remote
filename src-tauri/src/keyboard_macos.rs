@@ -26,7 +26,7 @@ impl KeyboardCapture {
         target: Option<ScreenInputTarget>,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
-        // Tauri supplied this NSWindow and it is live for this command. Native open retains it.
+        // GPUI owns the NSWindow. Native open retains it for the event monitor.
         let mut keyboard = unsafe { vnt_macos::Keyboard::open(window)? };
         let active = Arc::new(AtomicBool::new(true));
         let run = active.clone();
@@ -64,7 +64,7 @@ impl KeyboardCapture {
                     while run.load(Ordering::Acquire) && connected.load(Ordering::Acquire) {
                         let r = *rect.lock().unwrap();
                         let value = keyboard
-                            .read([r.left, r.top, r.right, r.bottom])
+                            .read([r.left, r.top, r.right, r.bottom], r.relative)
                             .map_err(|_| ())?;
                         if value["overflow"] == true {
                             return Err(());

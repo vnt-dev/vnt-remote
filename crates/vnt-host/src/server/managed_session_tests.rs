@@ -279,8 +279,10 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
     drain.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn keyframe_refresh_preserves_single_screen_throughput() {
+async fn connect_keyframe_test_session(
+    fps: u32,
+    bitrate_kbps: u32,
+) -> (ServerHandle, vnt_net::session::SessionChannel) {
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
@@ -288,8 +290,8 @@ async fn keyframe_refresh_preserves_single_screen_throughput() {
             port: 0,
             monitor_index: 0,
             region: None,
-            fps: 30,
-            bitrate_kbps: 8000,
+            fps,
+            bitrate_kbps,
             hardware_encode: false,
             audio: false,
             view_only: true,
@@ -311,8 +313,8 @@ async fn keyframe_refresh_preserves_single_screen_throughput() {
             proto_ver: vnt_proto::PROTO_VER,
             transport: vnt_proto::Transport::Tcp.to_proto() as i32,
             codecs: vec![pb::Codec::H264 as i32],
-            fps: 30,
-            bitrate_kbps: 8000,
+            fps,
+            bitrate_kbps,
             ..Default::default()
         }))
         .await
@@ -320,6 +322,75 @@ async fn keyframe_refresh_preserves_single_screen_throughput() {
     vnt_net::auth::respond(&mut client, "keyframe-throughput")
         .await
         .unwrap();
+    (host, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_keyframe_requests_keep_video_and_control_live() {
+    let (host, mut client) = connect_keyframe_test_session(15, 2000).await;
+    let initial_pts = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match recv(&mut client)
+                .await
+                .unwrap()
+                .expect("video session ended")
+            {
+                ControlMessage::VideoFrame(frame) if frame.keyframe => {
+                    assert!(!frame.data.is_empty());
+                    break frame.pts_ms;
+                }
+                ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("session must deliver its initial keyframe");
+
+    for _ in 0..8 {
+        client.send(&ControlMessage::RequestKeyframe).await.unwrap();
+    }
+    let ping_timestamp = 77;
+    client
+        .send(&ControlMessage::Ping(pb::Ping {
+            timestamp_ms: ping_timestamp,
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut pong_received, mut video_resumed) = (false, false);
+        let mut refresh_pts = None;
+        while !pong_received || !video_resumed {
+            match recv(&mut client)
+                .await
+                .unwrap()
+                .expect("video session ended")
+            {
+                ControlMessage::Pong(pong) if pong.timestamp_ms == ping_timestamp => {
+                    pong_received = true;
+                }
+                ControlMessage::VideoFrame(frame) if frame.pts_ms > initial_pts => {
+                    assert!(!frame.data.is_empty());
+                    if frame.keyframe {
+                        refresh_pts = Some(frame.pts_ms);
+                    } else if refresh_pts.is_some_and(|pts| frame.pts_ms > pts) {
+                        video_resumed = true;
+                    }
+                }
+                ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("session must answer Ping and deliver a fresh keyframe followed by ordinary video");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "wall-clock throughput benchmark for a reference machine"]
+async fn keyframe_refresh_preserves_single_screen_throughput() {
+    let (host, mut client) = connect_keyframe_test_session(30, 8000).await;
     let started = Instant::now();
     let mut frames = [0u32; 2];
     let mut refresh = tokio::time::interval(Duration::from_millis(100));

@@ -126,6 +126,53 @@ unsafe extern "C" {
         size: usize,
     ) -> i32;
 }
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn vnt_gpu_from_d3d11(device: *mut c_void, error: *mut c_char, size: usize) -> *mut c_void;
+    fn vnt_gpu_window_painter_create(
+        device: *mut c_void,
+        error: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
+    fn vnt_gpu_window_painter_destroy(painter: *mut c_void);
+    fn vnt_gpu_window_paint(
+        painter: *mut c_void,
+        target: *mut c_void,
+        frame: *const FrameInfo,
+        viewport: *const NativeViewport,
+        cursor: *const NativeCursor,
+        completed: *mut u64,
+        error: *mut c_char,
+        size: usize,
+    ) -> u64;
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn vnt_gpu_from_metal(
+        device: *mut c_void,
+        queue: *mut c_void,
+        error: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
+    fn vnt_gpu_metal_painter_create(
+        device: *mut c_void,
+        error: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
+    fn vnt_gpu_metal_painter_destroy(painter: *mut c_void);
+    fn vnt_gpu_metal_paint(
+        painter: *mut c_void,
+        command: *mut c_void,
+        texture: *mut c_void,
+        frame: *const FrameInfo,
+        upload: bool,
+        viewport: *const NativeViewport,
+        cursor: *const NativeCursor,
+        error: *mut c_char,
+        size: usize,
+    ) -> i32;
+}
 fn error(buffer: &[c_char]) -> anyhow::Error {
     anyhow::anyhow!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
         .to_string_lossy()
@@ -141,6 +188,26 @@ impl Drop for Gpu {
     }
 }
 impl Gpu {
+    /// # Safety
+    /// `device` points to a valid ID3D11Device. The returned GPU retains it.
+    #[cfg(windows)]
+    pub unsafe fn from_d3d11(device: *mut c_void) -> Result<Arc<Self>> {
+        let mut message = [0; 512];
+        let raw = unsafe { vnt_gpu_from_d3d11(device, message.as_mut_ptr(), message.len()) };
+        Ok(Arc::new(Self(
+            NonNull::new(raw).ok_or_else(|| error(&message))?,
+        )))
+    }
+    /// # Safety
+    /// `device` and `queue` point to the renderer's live Metal device and command queue.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn from_metal(device: *mut c_void, queue: *mut c_void) -> Result<Arc<Self>> {
+        let mut message = [0; 512];
+        let raw = unsafe { vnt_gpu_from_metal(device, queue, message.as_mut_ptr(), message.len()) };
+        Ok(Arc::new(Self(
+            NonNull::new(raw).ok_or_else(|| error(&message))?,
+        )))
+    }
     pub fn new() -> Result<Arc<Self>> {
         let mut message = [0; 512];
         let raw = unsafe { vnt_gpu_create(message.as_mut_ptr(), message.len()) };
@@ -216,6 +283,165 @@ impl Gpu {
             return Err(error(&message));
         }
         Ok(pixels)
+    }
+}
+
+/// A render target borrowed from GPUI for one background paint.
+pub struct WindowTarget {
+    #[cfg(windows)]
+    pub render_target: *mut c_void,
+    #[cfg(target_os = "macos")]
+    pub command_buffer: *mut c_void,
+    #[cfg(target_os = "macos")]
+    pub texture: *mut c_void,
+}
+
+/// Paints into the GPUI back buffer on its window thread. A decoder texture
+/// stays leased until the native completion query signals.
+#[cfg(windows)]
+pub struct WindowPainter {
+    raw: NonNull<c_void>,
+    gpu: Arc<Gpu>,
+    pending: VecDeque<(u64, Arc<Frame>)>,
+}
+
+#[cfg(windows)]
+impl WindowPainter {
+    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        let mut message = [0; 512];
+        let raw = unsafe {
+            vnt_gpu_window_painter_create(gpu.native_device(), message.as_mut_ptr(), message.len())
+        };
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| error(&message))?,
+            gpu,
+            pending: VecDeque::new(),
+        })
+    }
+
+    pub(crate) unsafe fn paint(
+        &mut self,
+        target: WindowTarget,
+        frame: Arc<Frame>,
+        cursor: &crate::cursor::Overlay,
+        viewport: Viewport,
+    ) -> Result<()> {
+        if self.pending.len() >= 4 {
+            self.gpu.wait()?;
+            self.pending.clear();
+        }
+        let mut message = [0; 512];
+        let mut completed = 0;
+        let sequence = unsafe {
+            vnt_gpu_window_paint(
+                self.raw.as_ptr(),
+                target.render_target,
+                &frame.info,
+                &viewport.into(),
+                &cursor.into(),
+                &mut completed,
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        };
+        if sequence == 0 {
+            bail!(error(&message));
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|(seq, _)| *seq <= completed)
+        {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((sequence, frame));
+        Ok(())
+    }
+}
+
+/// Encodes video into GPUI's drawable before it encodes the UI pass.
+#[cfg(target_os = "macos")]
+pub struct WindowPainter {
+    raw: NonNull<c_void>,
+    uploaded: std::sync::Weak<Frame>,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowPainter {
+    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        let mut message = [0; 512];
+        let raw = unsafe {
+            vnt_gpu_metal_painter_create(gpu.native_device(), message.as_mut_ptr(), message.len())
+        };
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| error(&message))?,
+            uploaded: std::sync::Weak::new(),
+        })
+    }
+
+    pub(crate) unsafe fn paint(
+        &mut self,
+        target: WindowTarget,
+        frame: Arc<Frame>,
+        cursor: &crate::cursor::Overlay,
+        viewport: Viewport,
+    ) -> Result<()> {
+        use block2::RcBlock;
+        use objc2::runtime::ProtocolObject;
+        use objc2_metal::MTLCommandBuffer;
+        use std::cell::Cell;
+
+        let weak = Arc::downgrade(&frame);
+        let upload = !self.uploaded.ptr_eq(&weak);
+        let mut message = [0; 512];
+        let result = unsafe {
+            vnt_gpu_metal_paint(
+                self.raw.as_ptr(),
+                target.command_buffer,
+                target.texture,
+                &frame.info,
+                upload,
+                &viewport.into(),
+                &cursor.into(),
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        };
+        if result < 0 {
+            self.uploaded = std::sync::Weak::new();
+            return Err(error(&message));
+        }
+        self.uploaded = weak;
+        // Retain the imported decoder surface until this very command finishes.
+        // Destroying an uncommitted command also drops the block and the lease.
+        let lease = Cell::new(Some(frame));
+        let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            drop(lease.take());
+        });
+        let command = unsafe {
+            &*target
+                .command_buffer
+                .cast::<ProtocolObject<dyn MTLCommandBuffer>>()
+        };
+        unsafe { command.addCompletedHandler(RcBlock::as_ptr(&block)) };
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WindowPainter {
+    fn drop(&mut self) {
+        unsafe { vnt_gpu_metal_painter_destroy(self.raw.as_ptr()) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowPainter {
+    fn drop(&mut self) {
+        let _ = self.gpu.wait();
+        unsafe {
+            vnt_gpu_window_painter_destroy(self.raw.as_ptr());
+        }
     }
 }
 pub struct Devices(Mutex<Arc<Gpu>>);

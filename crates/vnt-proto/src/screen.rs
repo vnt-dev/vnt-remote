@@ -74,7 +74,10 @@ mod tests {
     #[test]
     fn encoder_budget_remains_internal_with_or_without_a_screen_envelope() {
         use crate::{control, pb::ChannelKind, session, Transport};
-        let budget = Message::TransportEstimate(pb::TransportEstimate { video_kbps: 3000 });
+        let budget = Message::TransportEstimate(pb::TransportEstimate {
+            video_kbps: 3000,
+            video_peak_kbps: 4000,
+        });
         for transport in [Transport::Tcp, Transport::Hybrid, Transport::Quic] {
             assert!(!session::allowed_on(
                 &budget,

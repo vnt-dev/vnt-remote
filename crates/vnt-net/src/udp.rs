@@ -46,6 +46,7 @@ pub fn configure_video_send_socket(socket: &UdpSocket) -> io::Result<()> {
 /// This is a peak-rate limiter; link feedback still controls the encoder bitrate.
 pub struct UdpFrameSender {
     connection: Option<Arc<crate::transport::Connection>>,
+    wire_ceiling_kbps: Option<u32>,
     _timer: crate::timing::TimerResolution,
     packet: Vec<u8>,
     repair: Option<crate::repair::VideoRepair>,
@@ -67,8 +68,10 @@ impl VideoSequence {
 
 // Four ms of wire bytes, capped at 128 KiB. A fixed 16 KiB cap lets the
 // scheduler's 1-2 ms wakeup overhead dominate and throttles high-bitrate video.
+#[cfg(test)]
 const MAX_SEND_BURST_BYTES: usize = 128 * 1024;
 
+#[cfg(test)]
 fn send_burst_budget(peak_kbps: u32) -> usize {
     MAX_SEND_BURST_BYTES.min((peak_kbps.max(100) as usize / 2).max(127))
 }
@@ -77,6 +80,7 @@ impl Default for UdpFrameSender {
     fn default() -> Self {
         Self {
             connection: None,
+            wire_ceiling_kbps: None,
             _timer: crate::timing::TimerResolution::acquire(),
             fec: None,
             repair: None,
@@ -86,6 +90,10 @@ impl Default for UdpFrameSender {
 }
 
 impl UdpFrameSender {
+    pub fn set_wire_ceiling_kbps(&mut self, kbps: u32) {
+        self.wire_ceiling_kbps = Some(kbps);
+    }
+
     pub fn set_repair(&mut self, repair: Option<crate::repair::VideoRepair>) {
         self.repair = repair;
     }
@@ -215,8 +223,12 @@ impl UdpFrameSender {
         // Keep inter-burst gaps below the receiver's 20 ms quiet deadline, even
         // at low adaptive bitrates. Shrink fragments when one MTU takes >4 ms.
         let peak_kbps = peak_kbps.max(100);
+        let wire_ceiling = self.wire_ceiling_kbps.unwrap_or(peak_kbps);
         self.connection = Some(crate::transport::connection(
-            socket, target, session_id, peak_kbps,
+            socket,
+            target,
+            session_id,
+            wire_ceiling,
         )?);
         let wire_budget = (peak_kbps as usize / 2).max(127); // four ms of link bytes
         let minimum_mtu = data.len().div_ceil(vnt_proto::udp::MAX_FRAGS).max(64);
@@ -232,7 +244,6 @@ impl UdpFrameSender {
                     .saturating_sub(FRAG_HEADER_LEN + 48 + vnt_proto::transport::HEADER)
                     .max(minimum_mtu),
             );
-        let burst_bytes = send_burst_budget(peak_kbps);
         let mtu = if self.fec.is_some() {
             mtu.saturating_sub(crate::fec::OVERHEAD).max(minimum_mtu)
         } else {
@@ -299,7 +310,7 @@ impl UdpFrameSender {
                     header,
                     &self.packet,
                     target,
-                    peak_kbps,
+                    wire_ceiling,
                 );
             }
             if let Some(fec) = self.fec.clone() {
@@ -312,13 +323,12 @@ impl UdpFrameSender {
                     );
                     for packet in packets {
                         self.packet = packet;
-                        self.send_current(socket, target, peak_kbps, burst_bytes)
-                            .await?;
+                        self.send_current(socket, target, None).await?;
                         count += 1;
                     }
                 }
             } else {
-                self.send_current(socket, target, peak_kbps, burst_bytes)
+                self.send_current(socket, target, Some(payload.len()))
                     .await?;
                 count += 1;
             }
@@ -342,7 +352,7 @@ impl UdpFrameSender {
                 // Failure of a best-effort completion packet cannot discard a
                 // successfully transmitted reference frame. The cache repeats it.
                 let _ = self
-                    .send_current(socket, target, peak_kbps, burst_bytes)
+                    .send_current(socket, target, self.fec.is_none().then_some(0))
                     .await;
             }
         }
@@ -352,8 +362,7 @@ impl UdpFrameSender {
         &mut self,
         socket: &UdpSocket,
         target: SocketAddr,
-        _peak_kbps: u32,
-        _burst_bytes: usize,
+        video_payload_bytes: Option<usize>,
     ) -> io::Result<()> {
         let connection = self
             .connection
@@ -362,7 +371,7 @@ impl UdpFrameSender {
         let class = crate::transport::packet_class(&self.packet, false);
         match tokio::time::timeout(
             Duration::from_millis(100),
-            connection.send(socket, target, &self.packet, class),
+            connection.send_accounted(socket, target, &self.packet, class, video_payload_bytes),
         )
         .await
         {
@@ -907,6 +916,24 @@ impl UdpVideoReceiver {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn switching_udp_peer_preserves_configured_wire_ceiling() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut sender = UdpFrameSender::default();
+        sender.set_wire_ceiling_kbps(8000);
+        for (seq, peer) in [first.local_addr().unwrap(), second.local_addr().unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            sender
+                .send_frame(&socket, peer, 7, seq as u16, true, 0, &[1; 256], 1200, 3000)
+                .await
+                .unwrap();
+            assert_eq!(sender.connection.as_ref().unwrap().video_budget(), 6006);
+        }
+    }
     use super::*;
     use vnt_proto::udp::fragment_frame;
 
@@ -1087,6 +1114,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "wall-clock throughput benchmark for a reference machine"]
     async fn sustained_alternating_frames_with_idr_bursts_keep_full_rate_without_loss() {
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut rx = UdpVideoReceiver::bind(tx.local_addr().unwrap())

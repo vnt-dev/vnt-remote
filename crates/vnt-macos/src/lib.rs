@@ -106,6 +106,7 @@ unsafe extern "C" {
         top: i32,
         right: i32,
         bottom: i32,
+        relative: bool,
     ) -> *mut c_char;
 }
 pub trait ClipboardFiles: Send + Sync + 'static {
@@ -579,9 +580,9 @@ impl Keyboard {
             Ok(Self(p))
         }
     }
-    pub fn read(&mut self, area: [i32; 4]) -> Result<serde_json::Value, String> {
+    pub fn read(&mut self, area: [i32; 4], relative: bool) -> Result<serde_json::Value, String> {
         unsafe {
-            let p = vnt_keyboard_read(self.0, area[0], area[1], area[2], area[3]);
+            let p = vnt_keyboard_read(self.0, area[0], area[1], area[2], area[3], relative);
             if p.is_null() {
                 return Err("键盘接管已停止".into());
             }

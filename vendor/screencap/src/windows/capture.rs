@@ -27,8 +27,11 @@ impl ScreenGrabber {
     pub fn new_hdr(monitor: &Monitor) -> io::Result<Self> {
         Ok(Self { backend: CaptureBackend::Graphics(graphics_capture::ScreenGrabber::with_hdr(monitor, true)?) })
     }
-    pub fn cursor_embedded(&self)->bool {
-        match &self.backend {CaptureBackend::Graphics(g)=>g.cursor_embedded(),CaptureBackend::Dxgi(g)=>g.cursor_embedded(),CaptureBackend::Gdi(_)=>false}
+    pub fn cursor_embedded(&self) -> bool {
+        match &self.backend {
+            CaptureBackend::Dxgi(g) => g.cursor_embedded(),
+            CaptureBackend::Graphics(_) | CaptureBackend::Gdi(_) => false,
+        }
     }
     /// GPU-capable backends return an immutable texture; GDI requests CPU fallback.
     pub fn next_native_frame(&mut self) -> io::Result<Option<std::sync::Arc<super::NativeFrame>>> {

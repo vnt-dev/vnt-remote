@@ -31,6 +31,11 @@ fn portable_capture_keeps_its_subscription_alive_and_reopens_after_desktop_pause
     let (sent, frames) = std::sync::mpsc::channel();
     let consumer = std::thread::spawn(move || {
         while let Some(frame) = subscription.recv() {
+            #[cfg(windows)]
+            assert!(
+                !frame.cursor_embedded,
+                "shared capture includes the system cursor"
+            );
             if sent.send(frame.captured_at).is_err() {
                 break;
             }

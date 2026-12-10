@@ -49,6 +49,8 @@ pub struct EncodeParams {
     pub fps: u32,
     /// 目标码率 kbps；具体码控模式由编码后端决定（MF 请求低延迟 CBR）。
     pub bitrate_kbps: u32,
+    /// Peak payload budget for a backend that supports low-delay VBR. Zero selects its default.
+    pub peak_bitrate_kbps: u32,
     /// 关键帧间隔（帧数），另支持运行中 force_keyframe。
     pub gop: u32,
 }
@@ -63,7 +65,11 @@ impl EncodeParams {
                 "视频尺寸须为受支持范围内的正偶数".into(),
             ));
         }
-        if !(1..=144).contains(&self.fps) || !(100..=500_000).contains(&self.bitrate_kbps) {
+        if !(1..=144).contains(&self.fps)
+            || !(100..=500_000).contains(&self.bitrate_kbps)
+            || (self.peak_bitrate_kbps != 0
+                && !(self.bitrate_kbps..=500_000).contains(&self.peak_bitrate_kbps))
+        {
             return Err(EncodeError::Reconfigure("帧率或码率超出支持范围".into()));
         }
         Ok(())
@@ -75,6 +81,7 @@ impl EncodeParams {
             height,
             fps,
             bitrate_kbps,
+            peak_bitrate_kbps: 0,
             gop: fps.saturating_mul(2).max(30),
             full_chroma: false,
             hdr: false,
@@ -192,6 +199,9 @@ pub trait VideoEncoder: Send {
     /// Empty for the requested backend; otherwise describes the active compatibility path.
     fn fallback_reason(&self) -> &str {
         ""
+    }
+    fn is_variable_bitrate(&self) -> bool {
+        false
     }
 
     /// An in-band encoder replacement invalidates the old reference chain.

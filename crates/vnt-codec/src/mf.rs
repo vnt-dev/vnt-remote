@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use vnt_proto::negotiate::EncoderCap;
+use vnt_proto::{negotiate::EncoderCap, Codec};
 
 use crate::color;
 use crate::{EncodeError, EncodeParams, EncodedPacket, VideoEncoder};
@@ -30,6 +30,21 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows_core::{Interface, GUID};
 mod gpu;
+
+fn quality_vs_speed(codec: Codec, hardware: bool, p: &EncodeParams) -> u32 {
+    // Preserve encoder headroom outside the desktop workload measured on Intel MF.
+    let pixels = u64::from(p.width) * u64::from(p.height);
+    if hardware
+        && codec == Codec::Hevc
+        && pixels <= 1920 * 1080
+        && p.fps <= 30
+        && p.bitrate_kbps <= 14_000
+    {
+        50
+    } else {
+        0
+    }
+}
 
 /// COM 指针的 Send 包装（调用方保证实际使用线程安全：MFT 为自由线程模型）。
 struct SendPtr<T>(T);
@@ -809,8 +824,7 @@ impl MfEncoder {
             }
         };
         unsafe {
-            // Match the reference desktop encoder: CBR, no B pictures, fastest
-            // quality/speed setting. Avoid driver defaults that buffer or reorder.
+            // CBR, low latency and no B pictures keep the live stream in order.
             match api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
@@ -829,7 +843,11 @@ impl MfEncoder {
             );
             set_u32(&CODECAPI_AVEncMPVGOPSize, p.gop, "GOPSize");
             set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount");
-            set_u32(&CODECAPI_AVEncCommonQualityVsSpeed, 0, "QualityVsSpeed");
+            set_u32(
+                &CODECAPI_AVEncCommonQualityVsSpeed,
+                quality_vs_speed(self.codec, self.hardware, p),
+                "QualityVsSpeed",
+            );
             if let Err(e) = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(true)) {
                 log::debug!("CodecAPI LowLatency 不受支持: {e}");
             }
@@ -1353,6 +1371,21 @@ impl Drop for MfEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_hevc_balances_quality_only_at_the_tested_desktop_workload() {
+        let desktop = EncodeParams::new(1920, 1080, 30, 14_000);
+        assert_eq!(quality_vs_speed(Codec::Hevc, true, &desktop), 50);
+        assert_eq!(quality_vs_speed(Codec::H264, true, &desktop), 0);
+        assert_eq!(quality_vs_speed(Codec::Hevc, false, &desktop), 0);
+        for params in [
+            EncodeParams::new(1920, 1080, 60, 4_000),
+            EncodeParams::new(2560, 1440, 30, 4_000),
+            EncodeParams::new(1920, 1080, 30, 30_000),
+        ] {
+            assert_eq!(quality_vs_speed(Codec::Hevc, true, &params), 0);
+        }
+    }
 
     #[test]
     fn small_ivf_packet_must_not_be_mistaken_for_bare_obus() {

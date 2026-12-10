@@ -1,4 +1,4 @@
-import { remoteDisplay } from './remote';
+import { api } from './api';
 
 export interface CodecSupport {
   h264: boolean;
@@ -10,7 +10,7 @@ export interface CodecSupport {
 }
 
 export async function probeCodecSupport(): Promise<CodecSupport> {
-  const capabilities = await remoteDisplay.capabilities().catch(() => []);
+  const capabilities = await api.videoCapabilities().catch(() => []);
   const supports = (codec: string) =>
     capabilities.some((c) => c.codec === codec && (c.hardware || c.software));
   const hevc = capabilities.find((c) => c.codec === 'hevc' && c.hardware);
@@ -29,7 +29,7 @@ export async function supportedCodecList(): Promise<string[]> {
 }
 export async function supportedHardwareCodecList(codecs: string[]): Promise<string[]> {
   if (!loadHwDecodePref()) return [];
-  const caps = await remoteDisplay.capabilities();
+  const caps = await api.videoCapabilities();
   return codecs.filter((codec) => caps.some((c) => c.codec === codec && c.hardware));
 }
 const HW_DECODE_KEY = 'vnt.hwDecode';

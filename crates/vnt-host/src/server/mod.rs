@@ -1802,8 +1802,6 @@ async fn handle_channel<
     } else {
         None
     };
-    let _cursor_policy =
-        vnt_capture::CursorLease::new(cursor_negotiated && _cursor_images.is_some());
     let _cursor = if snapshot.is_some() || service_desktop.is_some() {
         let tx = control_tx.clone();
         vnt_capture::CursorObserver::start(monitor.name.clone(), move |sample| {
@@ -2178,7 +2176,8 @@ async fn handle_channel<
             Ok(Some(ControlMessage::TransportFeedback(report))) => {
                 if report.session_id == session_id {
                     if let (Some(socket), Some(target)) = (&udp, *udp_peer.read().await) {
-                        if let Some(budget) = vnt_net::transport::feedback(socket, target, &report)
+                        if let Some(budget) =
+                            vnt_net::transport::feedback(socket, target, &report, true)
                         {
                             feedback.set_budget(budget);
                         }
@@ -2190,7 +2189,7 @@ async fn handle_channel<
                 // have independent file lanes. Only the trusted worker context
                 // identifies estimates produced by the connection scheduler.
                 if worker {
-                    feedback.set_budget(estimate.video_kbps);
+                    feedback.set_budget(estimate);
                 }
             }
             Ok(Some(ControlMessage::VideoNack(nack))) => {
@@ -2502,6 +2501,8 @@ fn pipeline_loop(
         };
     let mut output_permits = HashMap::<u64, (mpsc::OwnedPermit<VideoOut>, Instant)>::new();
     let mut cur_params: Option<EncodeParamsNow> = None;
+    #[cfg(windows)]
+    let mut still_source: Option<(u64, bool, Instant)> = None;
     tracing::info!(
         encoder = encoder.name(),
         hardware = encoder.is_hardware(),
@@ -2851,7 +2852,16 @@ fn pipeline_loop(
             hdr_wait_since = None;
         }
         let now = Instant::now();
-        if let Some(budget) = feedback.budget() {
+        if let Some(mut budget) = feedback.budget() {
+            let accepts_peak = cfg!(windows)
+                && hardware_encode
+                && codec == vnt_proto::Codec::Hevc
+                && !full_chroma
+                && !hdr
+                && fps <= 30;
+            if !accepts_peak {
+                budget.video_peak_kbps = 0;
+            }
             congestion.constrain_budget(budget, now);
         }
         if let Some((report, received_at)) = feedback.take() {
@@ -2920,17 +2930,117 @@ fn pipeline_loop(
             congestion.on_pressure(now);
         }
 
+        // Report from fresh capture ticks, including ticks that reuse a native image.
+        let el = last_stats.elapsed();
+        if el >= Duration::from_secs(1) {
+            let secs = el.as_secs_f64();
+            let (sent_frames, sent_bytes) = sent_stats.take();
+            let target = congestion.target();
+            if control_tx.capacity() > 8 {
+                let _ = control_tx.try_send(ControlMessage::StatsReport(pb::StatsReport {
+                    fps: (sent_frames as f64 / secs) as u32,
+                    bitrate_kbps: (sent_bytes as f64 * 8.0 / 1000.0 / secs) as u32,
+                    encode_ms: (stats_encode_us / stats_frames.max(1) as u64 / 1000) as u32,
+                    capture_ms: (stats_capture_ms / stats_inputs.max(1) as u64) as u32,
+                    target_fps: target.fps,
+                    target_bitrate_kbps: target.kbps,
+                    applied_fps: congestion.applied().fps,
+                    applied_bitrate_kbps: congestion.applied().kbps,
+                    loss_permille: congestion.loss_permille(now),
+                    encoder: Some(pb::EncoderStatus {
+                        name: encoder.name().to_owned(),
+                        hardware: encoder.is_hardware(),
+                        fallback_reason: encoder.fallback_reason().to_owned(),
+                    }),
+                }));
+            }
+            let cap_dropped = subscription.dropped_frames();
+            if !stats_send_wait.is_zero()
+                || stats_distress > 0
+                || cap_dropped > stats_dropped
+                || target.fps < fps
+                || target.kbps < bitrate_kbps
+            {
+                tracing::debug!(
+                    "管线: 本秒淘汰原始帧 {}、发送等待 {} ms、接收求助 {}、目标 {} fps / {} kbps",
+                    cap_dropped - stats_dropped,
+                    stats_send_wait.as_millis(),
+                    stats_distress,
+                    target.fps,
+                    target.kbps
+                );
+            }
+            tracing::info!(
+                send_wait_ms = stats_send_wait.as_millis() as u64,
+                queue_peak = stats_queue_peak,
+                raw_dropped = cap_dropped - stats_dropped,
+                keyframes = stats_keyframes,
+                config_skipped = stats_config_skipped,
+                input_fps = stats_inputs as f64 / secs,
+                encoded_fps = stats_frames as f64 / secs,
+                sent_fps = sent_frames as f64 / secs,
+                capture_ms = stats_capture_ms / stats_inputs.max(1) as u64,
+                encode_ms = stats_encode_us / stats_frames.max(1) as u64 / 1000,
+                "视频发送诊断"
+            );
+            stats_frames = 0;
+            stats_inputs = 0;
+            stats_encode_us = 0;
+            stats_capture_ms = 0;
+            stats_dropped = cap_dropped;
+            stats_send_wait = Duration::ZERO;
+            stats_queue_peak = 0;
+            stats_keyframes = 0;
+            stats_config_skipped = 0;
+            stats_distress = 0;
+            last_stats = std::time::Instant::now();
+        }
+
         // 分辨率变化 / 首帧：重配编码器并通知客户端
         let dims_changed = cur_params
             .as_ref()
             .map(|p| p.width != frame.width || p.height != frame.height)
             .unwrap_or(true);
+        #[cfg(windows)]
+        {
+            let native = source_frame
+                .native
+                .as_ref()
+                .filter(|_| !dims_changed && cursor_composition && output_permits.is_empty());
+            if let Some(native) = native {
+                let content = native.content_id();
+                let embedded = source_frame.cursor_embedded;
+                match &still_source {
+                    Some((previous, previous_embedded, since))
+                        if *previous == content
+                            && *previous_embedded == embedded
+                            && !keyframe_gate.due(now) =>
+                    {
+                        // Give the encoder time to refine the new static image.
+                        if now.duration_since(*since) >= Duration::from_millis(750) {
+                            congestion.on_unchanged_frame(now);
+                            continue;
+                        }
+                    }
+                    _ => still_source = Some((content, embedded, now)),
+                }
+            } else {
+                still_source = None;
+            }
+        }
         if dims_changed {
             let target = congestion.target();
             let mut params =
                 vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            #[cfg(windows)]
+            {
+                // Desktop receivers can explicitly request recovery, so avoid
+                // periodic quality jumps from a short GOP on CBR and fallback encoders.
+                params.gop = fps.saturating_mul(30);
+            }
             params.full_chroma = full_chroma;
             params.hdr = hdr;
+            params.peak_bitrate_kbps = target.peak_kbps;
             let mut configured = configure_for_frame(&params, &mut configure_failures, || {
                 #[cfg(windows)]
                 if let Some(native) = &source_frame.native {
@@ -3030,8 +3140,13 @@ fn pipeline_loop(
             congestion.attempted(now);
             let mut params =
                 vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            #[cfg(windows)]
+            {
+                params.gop = fps.saturating_mul(30);
+            }
             params.full_chroma = full_chroma;
             params.hdr = hdr;
+            params.peak_bitrate_kbps = target.peak_kbps;
             match encoder.reconfigure(&params, congestion.quality()) {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
@@ -3198,73 +3313,6 @@ fn pipeline_loop(
 
         // The lease also returns pixels on every continue/error/exit path.
         drop(source_frame);
-
-        // 每秒统计上报
-        let el = last_stats.elapsed();
-        if el >= Duration::from_secs(1) {
-            let secs = el.as_secs_f64();
-            let (sent_frames, sent_bytes) = sent_stats.take();
-            if control_tx.capacity() > 8 {
-                let _ = control_tx.try_send(ControlMessage::StatsReport(pb::StatsReport {
-                    fps: (sent_frames as f64 / secs) as u32,
-                    bitrate_kbps: (sent_bytes as f64 * 8.0 / 1000.0 / secs) as u32,
-                    encode_ms: (stats_encode_us / stats_frames.max(1) as u64 / 1000) as u32,
-                    capture_ms: (stats_capture_ms / stats_inputs.max(1) as u64) as u32,
-                    target_fps: congestion.target().fps,
-                    target_bitrate_kbps: congestion.target().kbps,
-                    applied_fps: congestion.applied().fps,
-                    applied_bitrate_kbps: congestion.applied().kbps,
-                    loss_permille: congestion.loss_permille(now),
-                    encoder: Some(pb::EncoderStatus {
-                        name: encoder.name().to_owned(),
-                        hardware: encoder.is_hardware(),
-                        fallback_reason: encoder.fallback_reason().to_owned(),
-                    }),
-                }));
-            }
-            let cap_dropped = subscription.dropped_frames();
-            let target = congestion.target();
-            if !stats_send_wait.is_zero()
-                || stats_distress > 0
-                || cap_dropped > stats_dropped
-                || target.fps < fps
-                || target.kbps < bitrate_kbps
-            {
-                // 抓屏邮箱淘汰、发送等待、接收端求助与目标参数。
-                tracing::debug!(
-                    "管线: 本秒淘汰原始帧 {}、发送等待 {} ms、接收求助 {}、目标 {} fps / {} kbps",
-                    cap_dropped - stats_dropped,
-                    stats_send_wait.as_millis(),
-                    stats_distress,
-                    target.fps,
-                    target.kbps
-                );
-            }
-            tracing::info!(
-                send_wait_ms = stats_send_wait.as_millis() as u64,
-                queue_peak = stats_queue_peak,
-                raw_dropped = cap_dropped - stats_dropped,
-                keyframes = stats_keyframes,
-                config_skipped = stats_config_skipped,
-                input_fps = stats_inputs as f64 / secs,
-                encoded_fps = stats_frames as f64 / secs,
-                sent_fps = sent_frames as f64 / secs,
-                capture_ms = stats_capture_ms / stats_inputs.max(1) as u64,
-                encode_ms = stats_encode_us / stats_frames.max(1) as u64 / 1000,
-                "视频发送诊断"
-            );
-            stats_frames = 0;
-            stats_inputs = 0;
-            stats_encode_us = 0;
-            stats_capture_ms = 0;
-            stats_dropped = cap_dropped;
-            stats_send_wait = Duration::ZERO;
-            stats_queue_peak = 0;
-            stats_keyframes = 0;
-            stats_config_skipped = 0;
-            stats_distress = 0;
-            last_stats = std::time::Instant::now();
-        }
     }
     // Remove only this subscriber. The capture source stops with its last lease.
     drop(subscription);

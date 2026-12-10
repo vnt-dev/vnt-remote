@@ -28,7 +28,6 @@ npm run lint
 针对性验证：
 
 ```sh
-cargo test --release -p vnt-host --lib keyframe_refresh_preserves_single_screen_throughput -- --nocapture --test-threads=1
 cargo test -p vnt-host --lib multiscreen --locked
 cargo test -p vnt-net --lib multiscreen --locked
 npm test -- useRemoteDecoder
@@ -36,6 +35,15 @@ cargo test -p vnt-remote --release --test adaptive_link -- --nocapture --test-th
 ```
 
 弱网中继测试验证丢包后的降码率/帧率及同一会话恢复。单元测试覆盖发送节奏、关键帧突发、部分发送取消、序号回绕、参考依赖和媒体背压下的独立控制消息。
+
+## 吞吐基准
+
+在固定配置的机器上逐项执行。关键帧请求基准对照两段实际收流 FPS。UDP 基准测量交替大小的帧与关键帧突发下的吞吐、帧序和完整性。日常 CI 检查关键帧刷新和会话连续性、发送节奏及分片重组。
+
+```sh
+cargo test --release -p vnt-host --lib --locked server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput -- --ignored --exact --nocapture --test-threads=1
+cargo test --release -p vnt-net --lib --locked udp::tests::sustained_alternating_frames_with_idr_bursts_keep_full_rate_without_loss -- --ignored --exact --nocapture --test-threads=1
+```
 
 ## 交互与长时间测试
 

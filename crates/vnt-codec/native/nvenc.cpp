@@ -72,7 +72,8 @@ struct Nv:Backend {
     }
     void close(){CUcontext previous=nullptr;bool active=cuda && cuda->push(cuda->context)==CUDA_SUCCESS;if(session){if(registered)api.nvEncUnregisterResource(session,registered);if(bitstream)api.nvEncDestroyBitstreamBuffer(session,bitstream);api.nvEncDestroyEncoder(session);session=nullptr;}if(active)cuda->pop(&previous);if(dll){FreeLibrary(dll);dll=nullptr;}}
     ~Nv(){close();}
-    bool bitrate(uint32_t kbps) override {
+    bool bitrate(uint32_t kbps,uint32_t) override {
+        if(kbps*1000==config.rcParams.averageBitRate)return true;
         CudaInput::Scope active(cuda.get());
         auto next=config;next.rcParams.averageBitRate=next.rcParams.maxBitRate=kbps*1000;next.rcParams.vbvBufferSize=kbps*1000/init.frameRateNum;next.rcParams.vbvInitialDelay=next.rcParams.vbvBufferSize;
         NV_ENC_RECONFIGURE_PARAMS change={};change.version=NV_ENC_RECONFIGURE_PARAMS_VER;change.reInitEncodeParams=init;change.reInitEncodeParams.encodeConfig=&next;

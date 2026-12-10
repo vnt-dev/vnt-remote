@@ -24,10 +24,11 @@ struct MetalDevice {
     id<MTLCommandQueue> queue;
     std::mutex mutex;
     std::atomic<bool> lost{false};
-    MetalDevice() : device(MTLCreateSystemDefaultDevice()) {
+    explicit MetalDevice(id<MTLDevice> device = MTLCreateSystemDefaultDevice(), id<MTLCommandQueue> queue = nil)
+        : device(device), queue(queue) {
         metal_check(device!=nil,"Cannot create Metal device");
-        queue=[device newCommandQueueWithMaxCommandBufferCount:16];
-        metal_check(queue!=nil,"Cannot create Metal command queue");
+        if (this->queue == nil) this->queue = [device newCommandQueueWithMaxCommandBufferCount:16];
+        metal_check(this->queue!=nil,"Cannot create Metal command queue");
     }
 };
 using MetalHandle=std::shared_ptr<MetalDevice>;

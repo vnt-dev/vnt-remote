@@ -84,7 +84,7 @@ impl ScreenGrabber {
             })
         }
     }
-    fn next_texture(&mut self) -> io::Result<Option<(ID3D11Texture2D, DxgiFrameGuard)>> {
+    fn next_texture(&mut self) -> io::Result<Option<(ID3D11Texture2D, DxgiFrameGuard, bool)>> {
         unsafe {
             if self.duplication.is_none() {
                 self.duplication = Some(self.output.DuplicateOutput(&self.device)?);
@@ -119,18 +119,25 @@ impl ScreenGrabber {
                 .ok_or_else(|| io::Error::other("Failed to acquire desktop resource"))?;
 
             let desktop_texture: ID3D11Texture2D = desktop_resource.cast()?;
-            Ok(Some((desktop_texture, guard)))
+            Ok(Some((desktop_texture, guard, frame_info.LastPresentTime != 0)))
         }
     }
     fn invalidate_duplication(&mut self) {
         self.duplication = None;
+        self.cursor_embedded = true;
         self.native = Default::default();
         self.staging = None;
         self.staging_key = (0, 0, 0);
     }
     pub fn next_native_frame(&mut self) -> io::Result<std::sync::Arc<super::NativeFrame>> {
         self.native.retire();
-        if let Some((texture, _guard)) = self.next_texture()? {
+        if let Some((texture, _guard, pixels_updated)) = self.next_texture()? {
+            if !pixels_updated {
+                // DXGI also wakes for a separately reported pointer update.
+                if let Ok(previous) = self.native.latest() {
+                    return Ok(previous);
+                }
+            }
             self.native
                 .copy(&self.device, &self.context, &texture, None)
         } else {
@@ -152,7 +159,7 @@ impl Grabber for ScreenGrabber {
         buf: &mut [u8],
         region: Option<Region>,
     ) -> io::Result<(usize, u32, u32)> {
-        if let Some((texture, _guard)) = self.next_texture()? {
+        if let Some((texture, _guard, _)) = self.next_texture()? {
             let (desc, width, height) = self.get_desc(&texture, None)?;
             let key = (width, height, desc.Format.0);
             if self.staging.is_none() || self.staging_key != key {

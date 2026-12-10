@@ -447,7 +447,7 @@ pub async fn send_screen_input_events(
 }
 
 impl InputArg {
-    fn into_message(self) -> Result<ControlMessage, String> {
+    pub fn into_message(self) -> Result<ControlMessage, String> {
         let ev = match self {
             InputArg::Reset => return Ok(ControlMessage::ResetInput(Default::default())),
             InputArg::Heartbeat => pb::input_event::Ev::Heartbeat(pb::InputHeartbeat {}),

@@ -69,6 +69,7 @@ export function stageInnoPayload({ root, target, version }) {
     ['vendor/vnt-core/LICENSE', 'vnt-core-LICENSE.txt'],
     ['vendor/kvazaar/LICENSE', 'kvazaar-LICENSE.txt'],
     ['vendor/opus/COPYING', 'opus-COPYING.txt'],
+    ['vendor/gpui/LICENSE-APACHE', 'GPUI-LICENSE-APACHE.txt'],
   ]) {
     copyFileSync(resolve(root, source), join(stageDirectory, 'licenses', name));
   }

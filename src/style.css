@@ -1,6 +1,6 @@
 /* ============================================================
    VNT Remote 全局样式 · 设计系统
-   主窗口（Home）与控制窗口（RemoteView）共享颜色 token。
+   主窗口（Home）颜色 token。
    .tag / button.ghost / --panel 等通用样式映射到同一套 token。
    ============================================================ */
 
@@ -87,11 +87,6 @@ body,
     sans-serif;
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
-}
-html.native-remote,
-html.native-remote body,
-html.native-remote #app {
-  background: transparent;
 }
 button,
 input,
@@ -1238,34 +1233,6 @@ button.ghost:hover {
   background: var(--ok);
 }
 
-/* 连接中 / 连接失败窗口（App.vue） */
-.connection-state {
-  min-height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  padding: 40px;
-  text-align: center;
-}
-.connection-state h2 {
-  margin: 22px 0 0;
-  font-size: 19px;
-}
-.connection-state p {
-  margin: 5px 0;
-}
-.brand-mark {
-  width: 46px;
-  height: 46px;
-  display: block;
-  object-fit: contain;
-}
-.actions {
-  display: flex;
-  gap: 12px;
-  margin-top: 18px;
-}
 .actions button {
   height: 36px;
   padding: 0 16px;

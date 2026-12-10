@@ -11,6 +11,7 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 import console from 'node:console';
 import { execFileSync } from 'node:child_process';
+import { packageMacosDmg } from './package-macos-dmg.mjs';
 import { stageVideoRuntime } from './stage-video-runtime.mjs';
 
 const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -29,10 +30,17 @@ if (process.platform === 'darwin') {
   const libraries = stageVideoRuntime(resolve(app, 'Contents/Frameworks'), {
     licensesDestination: resolve(app, 'Contents/Resources/licenses'),
   });
+  copyFileSync(
+    resolve('vendor/gpui/LICENSE-APACHE'),
+    resolve(app, 'Contents/Resources/licenses/GPUI-LICENSE-APACHE.txt'),
+  );
   for (const library of libraries)
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', library], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', app], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
+  const diskImage = resolve(root, `vnt-remote-${version}-macos-arm64.dmg`);
+  packageMacosDmg(app, diskImage);
+  console.log(`macOS disk image: ${diskImage}`);
   execFileSync(
     '/usr/bin/ditto',
     [
@@ -57,6 +65,7 @@ if (process.platform === 'darwin') {
     ['vendor/vnt-core/LICENSE', 'vnt-core'],
     ['vendor/kvazaar/LICENSE', 'kvazaar'],
     ['vendor/opus/COPYING', 'opus'],
+    ['vendor/gpui/LICENSE-APACHE', 'GPUI'],
   ])
     copyFileSync(resolve(file), resolve(directory, 'licenses', `${label}-LICENSE.txt`));
   // tar.exe is the Windows inbox bsdtar and supports ZIP output.

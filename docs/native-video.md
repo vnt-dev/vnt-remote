@@ -1,6 +1,6 @@
 # 原生视频构建与验证
 
-Windows x64 使用 Rust MSVC、D3D11VA 和原生 D3D11 显示；macOS 14+ arm64 使用 Xcode clang、VideoToolbox 和原生 Metal。两端共用 Rust 原生 GPU 接口，应用不启动 FFmpeg 子进程，也不依赖机器安装 FFmpeg。架构和验证范围见[低延迟实现](low-latency.md)。
+Windows x64 使用 Rust MSVC、D3D11VA 和 D3D11，macOS 14+ arm64 使用 Xcode clang、VideoToolbox 和 Metal。两端共用 GPUI 远控窗口和 Rust GPU 接口。视频与控件绘制到同一窗口表面。FFmpeg 解码库由应用进程内加载。架构和验证范围见[低延迟实现](low-latency.md)。
 
 ## 构建
 
@@ -27,8 +27,8 @@ npm test
 cargo test -p vnt-render
 # 交互桌面上的真实解码、颜色、裁剪、缩放与生命周期
 cargo test -p vnt-render -- --include-ignored --nocapture --test-threads=1 --skip windows_full_size_interframe_benchmark
-# Windows 透明 WebView 与原生 D3D11 合成
-cargo test -p vnt-remote --test native_video -- --ignored --nocapture
+# Windows 交互桌面上的 GPUI 窗口交换链和全屏
+cargo run -p vnt-remote --release --example windows_gpui_present --locked
 # 完整尺寸帧间码流；仅开发生成器需要带 libx264 的 FFmpeg CLI
 python scripts/generate-video-benchmark.py
 cargo test -p vnt-render --release windows_full_size_interframe_benchmark -- --ignored --nocapture
@@ -42,6 +42,6 @@ VNT_TEST_NATIVE_GPU=1 bash scripts/test-macos-native.sh
 
 解码、等待提交、交换链获取、CPU 提交和收包至提交分别计时。复制租约保持到 GPU 完成，只有后端提供 GPU 时间戳时才报告 GPU 绘制耗时。present 成功仅表示提交，真实输入到显示须用显示时间戳或高速摄影，不能由提交时间推算。
 
-验收覆盖 H.264/HEVC/AV1、关闭硬解、硬件初始化或运行中失败、尺寸变化、设备丢失、关键帧恢复、多屏、不同 DPI、最小化、全屏、透明 WebView 叠加及反复连接。性能与资源测试记录帧间隔、CPU、显存、阶段延迟和输入到显示分位。Mac 目标构建、双机交互、长期运行及干净系统安装仍须对应环境的结果。
+验收覆盖 H.264/HEVC/AV1、软解、硬件初始化或运行中失败、尺寸变化、设备丢失、关键帧恢复、多屏、不同 DPI、标题栏拖动、最小化、最大化、全屏、详情叠层和反复连接。性能与资源测试记录帧间隔、CPU、显存、阶段延迟和输入到显示分位。各平台的目标构建、双机交互、长期运行和干净系统安装分别记录。
 
 平台功能和构建入口见 [macOS](macos.md) 与 [Windows 服务](windows-service.md)；当前包身份及已执行检查见[交付记录](native-cleanup-20261205.json)。

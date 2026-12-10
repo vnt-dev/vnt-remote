@@ -66,6 +66,27 @@ struct Sent {
     us: u64,
     bytes: usize,
 }
+
+#[derive(Default)]
+struct VideoWireCost {
+    payload_bytes: u64,
+    wire_bytes: u64,
+    overhead_permille: Option<u32>,
+    has_unaccounted_video: bool,
+}
+
+impl VideoWireCost {
+    fn finish_window(&mut self) {
+        if self.payload_bytes >= 32 * 1024 {
+            let ratio = (self.wire_bytes * 1000).div_ceil(self.payload_bytes);
+            // Round up in 2.5% steps so small changes do not churn the encoder.
+            self.overhead_permille = Some((ratio.div_ceil(25) * 25).max(1050) as u32);
+        }
+        self.payload_bytes = 0;
+        self.wire_bytes = 0;
+    }
+}
+
 struct State {
     external_cc: bool,
     created: Instant,
@@ -88,6 +109,7 @@ struct State {
     redundancy: RedundancyBudget,
     window: Instant,
     wire_bytes: u64,
+    video_wire_cost: VideoWireCost,
     dropped_fec: u64,
     dropped_rtx: u64,
 }
@@ -194,7 +216,8 @@ pub fn feedback(
     socket: &Datagram,
     peer: SocketAddr,
     report: &pb::TransportFeedback,
-) -> Option<u32> {
+    single_screen: bool,
+) -> Option<pb::TransportEstimate> {
     if !transport::valid_feedback(report) {
         return None;
     }
@@ -204,7 +227,7 @@ pub fn feedback(
         session: report.session_id,
     };
     let connection = registry().lock().unwrap().get(&key)?.clone();
-    connection.feedback(report, Instant::now())
+    connection.feedback(report, Instant::now(), single_screen)
 }
 impl Connection {
     fn new(session: u32, kbps: u32) -> Self {
@@ -241,6 +264,7 @@ impl Connection {
                 redundancy: Default::default(),
                 window: now,
                 wire_bytes: 0,
+                video_wire_cost: VideoWireCost::default(),
                 dropped_fec: 0,
                 dropped_rtx: 0,
             }),
@@ -251,9 +275,14 @@ impl Connection {
     }
     pub fn video_budget(&self) -> u32 {
         let s = self.state.lock().unwrap();
-        payload_budget(&s)
+        payload_budget(&s, true).video_kbps
     }
-    fn feedback(&self, report: &pb::TransportFeedback, now: Instant) -> Option<u32> {
+    fn feedback(
+        &self,
+        report: &pb::TransportFeedback,
+        now: Instant,
+        single_screen: bool,
+    ) -> Option<pb::TransportEstimate> {
         if report.session_id != self.session || report.path_epoch != self.epoch {
             return None;
         }
@@ -333,7 +362,7 @@ impl Connection {
         }
         s.last_feedback = Some(now);
         s.report_us = Some(report.reported_us);
-        Some(payload_budget(&s))
+        Some(payload_budget(&s, single_screen))
     }
     pub async fn send(
         &self,
@@ -341,6 +370,18 @@ impl Connection {
         target: SocketAddr,
         payload: &[u8],
         class: Class,
+    ) -> io::Result<usize> {
+        self.send_accounted(socket, target, payload, class, None)
+            .await
+    }
+
+    pub(crate) async fn send_accounted(
+        &self,
+        socket: &Datagram,
+        target: SocketAddr,
+        payload: &[u8],
+        class: Class,
+        video_payload_bytes: Option<usize>,
     ) -> io::Result<usize> {
         let _admission = if class == Class::Audio {
             None
@@ -361,6 +402,7 @@ impl Connection {
                     s.redundancy = Default::default();
                     s.window = now;
                     s.wire_bytes = 0;
+                    s.video_wire_cost.finish_window();
                 }
                 let rate = if s.ceiling == 0 {
                     192
@@ -465,13 +507,34 @@ impl Connection {
                 s.sent.pop_first();
             }
             s.wire_bytes += bytes as u64;
+            if let Some(payload_bytes) = video_payload_bytes {
+                s.video_wire_cost.payload_bytes += payload_bytes as u64;
+                s.video_wire_cost.wire_bytes += bytes as u64;
+            } else if class == Class::Video {
+                s.video_wire_cost.has_unaccounted_video = true;
+            }
         }
         result
     }
 }
 
-fn payload_budget(s: &State) -> u32 {
-    (s.estimate.min(s.ceiling).saturating_sub(192) * 1000 / 1300).max(100)
+fn payload_budget(s: &State, single_screen: bool) -> pb::TransportEstimate {
+    let video_wire_kbps = s.estimate.min(s.ceiling).saturating_sub(192);
+    if !single_screen || s.external_cc || s.video_wire_cost.has_unaccounted_video {
+        return pb::TransportEstimate {
+            video_kbps: (video_wire_kbps * 1000 / 1300).max(100),
+            video_peak_kbps: 0,
+        };
+    }
+    let measured = s.video_wire_cost.overhead_permille;
+    let packet_cost = measured.unwrap_or(1150);
+    // Until a stable sample, keep the aggregate reservation. After that,
+    // reserve 10% of original video wire bytes for RTX.
+    let average_cost = measured.map_or(1300, |cost| (cost * 1100).div_ceil(1000));
+    pb::TransportEstimate {
+        video_kbps: (video_wire_kbps * 1000 / average_cost).max(100),
+        video_peak_kbps: (video_wire_kbps * 1000 / packet_cost).max(100),
+    }
 }
 
 fn expire_feedback(s: &mut State, now: Instant) {
@@ -572,6 +635,39 @@ impl Arrivals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampled_packet_cost_reserves_repair_once_and_keeps_peak_within_wire_budget() {
+        let connection = super::Connection::new(7, 8000);
+        let mut state = connection.state.lock().unwrap();
+        let initial = super::payload_budget(&state, true);
+        assert_eq!((initial.video_kbps, initial.video_peak_kbps), (6006, 6789));
+
+        state.video_wire_cost.payload_bytes = 100_000;
+        state.video_wire_cost.wire_bytes = 112_000;
+        state.video_wire_cost.finish_window();
+        let measured = super::payload_budget(&state, true);
+        assert_eq!(
+            (measured.video_kbps, measured.video_peak_kbps),
+            (6306, 6940)
+        );
+        assert_eq!(state.video_wire_cost.payload_bytes, 0);
+        assert_eq!(state.video_wire_cost.wire_bytes, 0);
+
+        assert_eq!(
+            super::payload_budget(&state, false),
+            pb::TransportEstimate {
+                video_kbps: 6006,
+                video_peak_kbps: 0,
+            }
+        );
+        state.video_wire_cost.has_unaccounted_video = true;
+        assert_eq!(super::payload_budget(&state, true).video_peak_kbps, 0);
+        assert_eq!(super::payload_budget(&state, true).video_kbps, 6006);
+        state.video_wire_cost.has_unaccounted_video = false;
+        state.external_cc = true;
+        assert_eq!(super::payload_budget(&state, true).video_peak_kbps, 0);
+        assert_eq!(super::payload_budget(&state, true).video_kbps, 6006);
+    }
     use super::*;
     #[test]
     fn completion_metadata_never_funds_redundancy() {
@@ -632,7 +728,7 @@ mod tests {
             }],
             truncated: false,
         };
-        assert!(c.feedback(&r, Instant::now()).is_none());
+        assert!(c.feedback(&r, Instant::now(), true).is_none());
         assert_eq!(c.state.lock().unwrap().estimate, 12000);
         assert_eq!(c.state.lock().unwrap().feedback_seq, 0);
         let now = Instant::now();
@@ -647,13 +743,16 @@ mod tests {
         let mut valid = r.clone();
         valid.arrivals[0].packet_id = 1;
         valid.path_epoch = c.epoch.wrapping_add(1);
-        assert!(c.feedback(&valid, now).is_none());
+        assert!(c.feedback(&valid, now, true).is_none());
         valid.path_epoch = c.epoch;
         assert!(
-            c.feedback(&valid, now).is_some(),
+            c.feedback(&valid, now, true).is_some(),
             "unknown ACKs must not consume a sequence"
         );
-        assert!(c.feedback(&valid, now).is_none(), "duplicate feedback");
+        assert!(
+            c.feedback(&valid, now, true).is_none(),
+            "duplicate feedback"
+        );
     }
 
     #[tokio::test]
@@ -724,7 +823,7 @@ mod tests {
                 arrivals,
                 truncated: false,
             };
-            c.feedback(&report, start + Duration::from_micros(base + 110_000))
+            c.feedback(&report, start + Duration::from_micros(base + 110_000), true)
                 .unwrap();
             let estimate = c.state.lock().unwrap().estimate;
             if sequence == 12 {
@@ -855,6 +954,7 @@ mod tests {
                         c.feedback(
                             &feedback,
                             start + Duration::from_micros(sent_us + 50_000 + rtt),
+                            true,
                         );
                         assert!((100..=12000).contains(&c.state.lock().unwrap().estimate));
                     }

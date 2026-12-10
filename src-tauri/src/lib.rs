@@ -4,7 +4,8 @@
 //! - `config`:  密码/端口等持久化
 //! - `server`:  被控端（抓屏→编码→UDP 推流，输入注入）
 //! - `client`:  控制端（协商→收流→原生 MediaSink）
-//! - `video`:   原生解码、D3D11/Metal 显示与窗口归属适配
+//! - `video`:   原生解码与媒体队列
+//! - `gpui_viewer`: Windows 和 macOS 远程控制窗口
 //! - `clipboard`: 剪贴板同步（文本 + 文件复制粘贴）
 //! - `commands`:前端 invoke 入口
 
@@ -18,6 +19,7 @@ pub mod config;
 pub mod connections;
 #[cfg(windows)]
 mod desktop;
+mod gpui_viewer;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
@@ -32,7 +34,6 @@ mod region_picker;
 #[cfg(target_os = "macos")]
 #[path = "region_picker_macos.rs"]
 mod region_picker;
-mod remote_windows;
 pub mod server;
 mod tray;
 pub mod video;
@@ -52,9 +53,6 @@ pub struct AppState {
     pub config_update: AsyncMutex<()>,
     pub next_window: std::sync::atomic::AtomicU64,
     pub resolution_notices: std::sync::Mutex<std::collections::HashMap<String, String>>,
-    pub window_params: std::sync::Mutex<std::collections::HashMap<String, client::ConnectParams>>,
-    pub child_windows:
-        std::sync::Mutex<std::collections::HashMap<String, remote_windows::ChildWindow>>,
     pub client: std::sync::Mutex<std::collections::HashMap<String, connections::Connections>>,
     /// 本进程主控连接的剪贴板服务；被控剪贴板由用户会话代理持有。
     pub clipboard: Arc<clipboard::ClipboardService>,
@@ -76,48 +74,22 @@ impl EventSink for TauriEventSink {
     }
 }
 
-pub struct WindowEventSink(
-    pub tauri::AppHandle,
-    pub String,
-    pub u64,
-    pub std::sync::Arc<std::sync::atomic::AtomicU64>,
-);
+pub(crate) struct WindowEventSink {
+    label: String,
+    generation: u64,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+impl WindowEventSink {
+    fn emit(&self, event: &str, value: &serde_json::Value) {
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) == self.generation {
+            gpui_viewer::event(&self.label, event, value);
+        }
+    }
+}
 impl EventSink for WindowEventSink {
     fn emit_json(&self, event: &str, payload_json: String) {
-        if self.3.load(std::sync::atomic::Ordering::Acquire) != self.2 {
-            return;
-        }
-        use tauri::Emitter;
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload_json) {
-            use tauri::Manager;
-            let children: Vec<_> = self
-                .0
-                .state::<AppState>()
-                .child_windows
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, child)| {
-                    child.owner == self.1
-                        && child.generation == self.2
-                        && value["sessionId"]
-                            .as_u64()
-                            .is_none_or(|id| id == child.session_id as u64)
-                })
-                .map(|(label, _)| label.clone())
-                .collect();
-            let _ = self.0.emit_to(self.1.as_str(), event, value.clone());
-            for label in children {
-                let _ = self.0.emit_to(label.as_str(), event, value.clone());
-                if event == "client://closed" {
-                    if let Some(window) = self.0.get_webview_window(&label) {
-                        // Never enter lifecycle cleanup while the connection registry is locked.
-                        let _ = self.0.run_on_main_thread(move || {
-                            let _ = window.close();
-                        });
-                    }
-                }
-            }
+            self.emit(event, &value);
         }
     }
 }
@@ -132,15 +104,13 @@ impl EventSink for NoopEventSink {
 impl AppState {
     pub fn close_control_window(&self, label: &str) {
         self.resolution_notices.lock().unwrap().remove(label);
-        self.window_params.lock().unwrap().remove(label);
-        // Drop outside the registry lock: disconnect emits an event to Tauri.
+        // Drop outside the registry lock: disconnect cancels network workers.
         let connection = self.client.lock().unwrap().remove(label);
         drop(connection);
     }
 
     pub async fn shutdown_all(&self) {
         self.link.stop().await;
-        self.child_windows.lock().unwrap().clear();
         if let Some(host) = self.host.lock().await.take() {
             host.stop().await;
         }
@@ -154,7 +124,6 @@ impl AppState {
             .collect();
         drop(clients);
         self.resolution_notices.lock().unwrap().clear();
-        self.window_params.lock().unwrap().clear();
     }
 }
 
@@ -197,7 +166,6 @@ pub fn run() {
     let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
     builder
         .setup(move |app| {
-            app.manage(video::Views::default());
             logging::init(&app.path().app_data_dir()?)?;
             let store = config::ConfigStore::new(&app.path().app_data_dir()?);
             #[cfg(windows)]
@@ -238,9 +206,7 @@ pub fn run() {
                 config_update: AsyncMutex::new(()),
                 next_window: std::sync::atomic::AtomicU64::new(1),
                 resolution_notices: Default::default(),
-                window_params: Default::default(),
                 client: Default::default(),
-                child_windows: Default::default(),
                 clipboard,
             });
             if !config::INSTALLED {
@@ -292,28 +258,6 @@ pub fn run() {
                     return;
                 }
             }
-            if window.label() != "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
-            {
-                #[cfg(target_os = "macos")]
-                {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        video::request_close(window);
-                    } else {
-                        video::destroyed(window.app_handle(), window.label());
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    video::close(window.app_handle(), window.label());
-                    remote_windows::close_window(window.app_handle(), window.label());
-                }
-                return;
-            }
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
@@ -324,9 +268,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             video::video_capabilities,
-            video::video_attach,
-            video::video_viewport,
-            video::video_detach,
             commands::app_edition,
             commands::computer_name,
             platform::platform_info,
@@ -342,24 +283,12 @@ pub fn run() {
             commands::server_stop,
             commands::server_status,
             commands::server_set_auto_start,
-            commands::client_send_sas,
             commands::list_monitors,
             commands::current_screen_size,
             commands::pick_screen_region,
             commands::list_audio_playback_devices,
             commands::local_ip,
             commands::open_control_window,
-            commands::control_window_params,
-            remote_windows::detach_screen,
-            remote_windows::screen_window_context,
-            commands::client_connect,
-            commands::client_disconnect,
-            commands::client_send_input,
-            commands::client_send_input_batch,
-            commands::client_set_keyboard_capture,
-            commands::client_request_keyframe,
-            commands::client_screen_command,
-            visibility::client_view_screen,
             commands::clipboard_cancel_transfer,
             commands::clipboard_file_offer,
             commands::clipboard_host_file_offers,

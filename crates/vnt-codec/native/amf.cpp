@@ -49,7 +49,8 @@ struct Amf:Backend {
     }
     void close(){if(encoder){encoder->Terminate();encoder=nullptr;}if(context){context->Terminate();context=nullptr;}if(dll){FreeLibrary(dll);dll=nullptr;}}
     ~Amf(){close();}
-    bool bitrate(uint32_t kbps)override{
+    bool bitrate(uint32_t kbps,uint32_t)override{
+        if(kbps==params.kbps)return true;
         if(encoder->SetProperty(rate(),amf_int64(kbps)*1000)!=AMF_OK)return false;
         amf_int64 applied=0;if(encoder->GetProperty(rate(),&applied)!=AMF_OK || applied!=amf_int64(kbps)*1000){encoder->SetProperty(rate(),amf_int64(params.kbps)*1000);return false;}
         params.kbps=kbps;return true;
