@@ -1062,6 +1062,7 @@ async fn handle_channel<
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
         || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || pb::EncoderMode::try_from(hello.encoder_mode).is_err()
         || !(1..=144).contains(&hello.fps)
         || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || !crate::resolution::validate(
@@ -1077,6 +1078,20 @@ async fn handle_channel<
             .await;
         return Ok(());
     }
+    let requested_encoder_mode = hello.encoder_mode();
+    if requested_encoder_mode == pb::EncoderMode::Hardware && !cfg.hardware_encode {
+        let _ = channel
+            .send(&ControlMessage::Denied(pb::Denied {
+                reason: "被控端已关闭硬件编码，请在被控端开启硬件编码或更改主控端的编码方式".into(),
+            }))
+            .await;
+        return Ok(());
+    }
+    let encoder_mode = if cfg.hardware_encode {
+        requested_encoder_mode
+    } else {
+        pb::EncoderMode::Software
+    };
     let transport = match vnt_proto::Transport::from_wire(hello.transport) {
         Ok(mode) if mode == vnt_proto::Transport::Tcp || udp.is_some() => mode,
         result => {
@@ -1169,7 +1184,11 @@ async fn handle_channel<
     }
     let caps: Vec<_> = caps
         .into_iter()
-        .filter(|c| cfg.hardware_encode || !c.hardware)
+        .filter(|cap| match encoder_mode {
+            pb::EncoderMode::Auto => true,
+            pb::EncoderMode::Hardware => cap.hardware,
+            pb::EncoderMode::Software => !cap.hardware,
+        })
         .collect();
     cfg.fps = hello.fps;
     cfg.bitrate_kbps = hello.bitrate_kbps;
@@ -1244,17 +1263,46 @@ async fn handle_channel<
         &client_hardware_codecs,
         hello.chroma_sampling(),
         hello.hdr,
-        hello.hevc_hdr && cfg.hardware_encode,
-        hello.hevc_hdr444 && cfg.hardware_encode,
-        hello.hevc444 && cfg.hardware_encode,
+        hello.hevc_hdr,
+        hello.hevc_hdr444,
+        hello.hevc444,
     ) else {
+        let description = if encoder_mode == pb::EncoderMode::Software
+            && client_codecs.as_slice() == [vnt_proto::Codec::Hevc]
+        {
+            "HEVC 需要硬件编码，请启用硬件编码或选择 H.264"
+        } else if encoder_mode == pb::EncoderMode::Software
+            && client_codecs.as_slice() == [vnt_proto::Codec::Av1]
+        {
+            "AV1 需要硬件编码，请启用硬件编码或选择 H.264"
+        } else {
+            match requested_encoder_mode {
+                pb::EncoderMode::Auto => "无共同支持的编解码",
+                pb::EncoderMode::Hardware => "被控端无兼容的硬件编码器",
+                pb::EncoderMode::Software => "被控端无兼容的软件编码器",
+            }
+        };
         let _ = channel
             .send(&ControlMessage::Denied(pb::Denied {
-                reason: format!("无共同支持的编解码（客户端可解: {client_codecs:?}）"),
+                reason: format!("{description}（客户端可解: {client_codecs:?}）"),
             }))
             .await;
         return Ok(());
     };
+
+    #[cfg(windows)]
+    if cap.codec == vnt_proto::Codec::H264 && !cap.hardware {
+        let prepared = tokio::task::spawn_blocking(vnt_codec::x264::prepare)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        if let Err(reason) = prepared {
+            let _ = channel
+                .send(&ControlMessage::Denied(pb::Denied { reason }))
+                .await;
+            return Ok(());
+        }
+    }
 
     // ---- 显示器 ----
     let monitors = match if cfg.synthetic {
@@ -1347,6 +1395,7 @@ async fn handle_channel<
     let audio_enabled = cfg.audio && hello.audio_enabled;
     if channel
         .send(&ControlMessage::Welcome(pb::Welcome {
+            encoder_mode: requested_encoder_mode as i32,
             system: vnt_proto::system::local() as i32,
             color_depth,
             capabilities: hello.capabilities & vnt_proto::platform_capabilities(),
@@ -1890,7 +1939,6 @@ async fn handle_channel<
         let codec = cap.codec;
         let fps = cfg.fps;
         let bitrate = cfg.bitrate_kbps;
-        let hardware_encode = cfg.hardware_encode;
         let capture_session = capture_session.clone();
         let keyframe_gate = keyframe_gate.clone();
         let receiver_distress = receiver_distress.clone();
@@ -1950,7 +1998,7 @@ async fn handle_channel<
                         capture,
                         fps,
                         bitrate_kbps: bitrate,
-                        hardware_encode,
+                        encoder_mode,
                         capture_session,
                         keyframe_gate,
                         receiver_distress,
@@ -2193,10 +2241,8 @@ async fn handle_channel<
                 }
             }
             Ok(Some(ControlMessage::VideoNack(nack))) => {
-                if nack.stream_id == 0 {
-                    if let Some(repair) = &video_repair {
-                        repair.request(nack);
-                    }
+                if let Some(repair) = &video_repair {
+                    repair.request(nack);
                 }
             }
             Ok(Some(ControlMessage::RequestKeyframe)) => {
@@ -2404,8 +2450,7 @@ struct PipelineContext {
     capture: SharedCapture,
     fps: u32,
     bitrate_kbps: u32,
-    /// 硬件编码开关：透传给 `vnt_codec::create_encoder`。
-    hardware_encode: bool,
+    encoder_mode: pb::EncoderMode,
     /// 会话独立的订阅取消状态，可在订阅创建前取消。
     capture_session: SessionCapture,
     /// 关键帧闸门（与会话 reader 共享）：节流所有关键帧请求。
@@ -2426,7 +2471,7 @@ fn pipeline_loop(
     context: PipelineContext,
     create_encoder: impl Fn(
         vnt_proto::Codec,
-        bool,
+        pb::EncoderMode,
         &Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn VideoEncoder>, vnt_codec::EncodeError>,
 ) {
@@ -2449,7 +2494,7 @@ fn pipeline_loop(
         capture,
         fps,
         bitrate_kbps,
-        mut hardware_encode,
+        mut encoder_mode,
         capture_session,
         keyframe_gate,
         receiver_distress,
@@ -2491,7 +2536,7 @@ fn pipeline_loop(
     let capture_wake = subscription.cancel_handle();
     let encoder_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || capture_wake.wake());
     let mut encoder: Box<dyn VideoEncoder> =
-        match create_encoder(codec, hardware_encode, &encoder_wake) {
+        match create_encoder(codec, encoder_mode, &encoder_wake) {
             Ok(e) => e,
             Err(e) => {
                 fatal!("创建编码器失败: {e}");
@@ -2660,7 +2705,7 @@ fn pipeline_loop(
             hdr = false;
             subscription.set_hdr(false);
             subscription.set_full_chroma(false);
-            match create_encoder(codec, hardware_encode, &encoder_wake) {
+            match create_encoder(codec, encoder_mode, &encoder_wake) {
                 Ok(fresh) => {
                     encoder = fresh;
                 }
@@ -2783,7 +2828,7 @@ fn pipeline_loop(
             };
             if frame_generation != desktop_generation {
                 desktop_generation = frame_generation;
-                match create_encoder(codec, hardware_encode, &encoder_wake) {
+                match create_encoder(codec, encoder_mode, &encoder_wake) {
                     Ok(fresh) => {
                         encoder = fresh;
                         output_permits.clear();
@@ -2854,11 +2899,10 @@ fn pipeline_loop(
         let now = Instant::now();
         if let Some(mut budget) = feedback.budget() {
             let accepts_peak = cfg!(windows)
-                && hardware_encode
                 && codec == vnt_proto::Codec::Hevc
                 && !full_chroma
                 && !hdr
-                && fps <= 30;
+                && (!encoder.is_hardware() || fps <= 30);
             if !accepts_peak {
                 budget.video_peak_kbps = 0;
             }
@@ -2899,7 +2943,7 @@ fn pipeline_loop(
             let generation = portable.generation.load(Ordering::Acquire);
             if generation as u64 != desktop_generation {
                 desktop_generation = generation as u64;
-                match create_encoder(codec, hardware_encode, &encoder_wake) {
+                match create_encoder(codec, encoder_mode, &encoder_wake) {
                     Ok(fresh) => {
                         encoder = fresh;
                         output_permits.clear();
@@ -3053,8 +3097,14 @@ fn pipeline_loop(
             }
             // Drivers can reject valid even region dimensions (for example very small crops).
             // Preserve the negotiated codec and exact visible rectangle with a software encoder.
-            if region.is_some() && matches!(configured, Ok(false)) && encoder.is_hardware() {
-                if let Ok(mut software) = create_encoder(codec, false, &encoder_wake) {
+            if encoder_mode == pb::EncoderMode::Auto
+                && region.is_some()
+                && matches!(configured, Ok(false))
+                && encoder.is_hardware()
+            {
+                if let Ok(mut software) =
+                    create_encoder(codec, pb::EncoderMode::Software, &encoder_wake)
+                {
                     if software.configure(&params).is_ok() {
                         tracing::info!(
                             encoder = software.name(),
@@ -3063,7 +3113,7 @@ fn pipeline_loop(
                             "区域尺寸不受硬件编码器支持，回退同格式软件编码"
                         );
                         encoder = software;
-                        hardware_encode = false;
+                        encoder_mode = pb::EncoderMode::Software;
                         configure_failures = 0;
                         configured = Ok(true);
                     }
@@ -3131,23 +3181,30 @@ fn pipeline_loop(
 
         // Commit only after configuration succeeds; failures leave the applied
         // stream and subscription unchanged and are retried at most once/sec.
-        if congestion.reconfigure_due(now)
-            || (encoder.runtime_capabilities().quality_tiers
-                && cur_quality != Some(congestion.quality())
-                && congestion.retry_ready(now))
-        {
+        let quality_changed = encoder.runtime_capabilities().quality_tiers
+            && cur_quality != Some(congestion.quality());
+        if congestion.reconfigure_due(now) || (quality_changed && congestion.retry_ready(now)) {
             let target = congestion.target();
+            let applied = congestion.applied();
             congestion.attempted(now);
-            let mut params =
-                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
-            #[cfg(windows)]
+            let result = if quality_changed
+                || (target.kbps, target.peak_kbps) != (applied.kbps, applied.peak_kbps)
             {
-                params.gop = fps.saturating_mul(30);
-            }
-            params.full_chroma = full_chroma;
-            params.hdr = hdr;
-            params.peak_bitrate_kbps = target.peak_kbps;
-            match encoder.reconfigure(&params, congestion.quality()) {
+                let mut params =
+                    vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+                #[cfg(windows)]
+                {
+                    params.gop = fps.saturating_mul(30);
+                }
+                params.full_chroma = full_chroma;
+                params.hdr = hdr;
+                params.peak_bitrate_kbps = target.peak_kbps;
+                encoder.reconfigure(&params, congestion.quality())
+            } else {
+                // A pacing-only change keeps the encoder's timebase and references.
+                Ok(vnt_codec::ReconfigureResult::Unchanged)
+            };
+            match result {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
                     if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
@@ -3831,7 +3888,7 @@ mod encoder_restart_tests {
             capture: SharedCapture::synthetic(64, 64),
             fps: 30,
             bitrate_kbps: 8000,
-            hardware_encode: true,
+            encoder_mode: pb::EncoderMode::Auto,
             capture_session: resources.capture_session.clone(),
             keyframe_gate: Default::default(),
             receiver_distress: Default::default(),

@@ -537,6 +537,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
         || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || pb::EncoderMode::try_from(hello.encoder_mode).is_err()
         || !(1..=144).contains(&hello.fps)
         || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || !crate::resolution::validate(

@@ -245,6 +245,7 @@ async fn measure(loss: Loss, fec: bool) -> Outcome {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,

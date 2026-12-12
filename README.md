@@ -18,6 +18,8 @@
 
 Windows 免安装版需要系统已安装 WebView2 Runtime。当前不支持 Intel Mac 和 Linux。两端请使用相同版本的应用。
 
+Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码时，被控端自动从 MSYS2 下载并校验固定版本的 x264 运行库，后续使用本地缓存。独立的 `vnt-x264-worker.exe` 通过管道交付编码帧，安装包随附该工具的源码和 GPL 许可。[x264 编码进程](tools/x264-worker/README.md)
+
 免安装目录中的解码 DLL 和运行库必须与 EXE 保持在一起。开发构建与原生视频验证见 [原生视频构建说明](docs/native-video.md)。
 
 ### Mac 首次打开

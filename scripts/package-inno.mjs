@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
+import { stageVideoLicenses } from './stage-video-runtime.mjs';
 
 const bundleTypeMarker = Buffer.from('__TAURI_BUNDLE_TYPE_VAR_UNK');
 
@@ -51,15 +52,16 @@ export function stageInnoPayload({ root, target, version }) {
   mkdirSync(join(stageDirectory, 'licenses'), { recursive: true });
   copyFileSync(mainBinary, join(stageDirectory, 'vnt-remote.exe'));
   copyFileSync(serviceBinary, join(stageDirectory, 'vnt-service.exe'));
+  copyFileSync(
+    join(runtimeDirectory, 'vnt-x264-worker.exe'),
+    join(stageDirectory, 'vnt-x264-worker.exe'),
+  );
 
   for (const library of runtimeLibraries) {
     copyFileSync(join(runtimeDirectory, library), join(stageDirectory, library));
   }
 
-  cpSync(join(runtimeDirectory, 'licenses'), join(stageDirectory, 'licenses'), {
-    recursive: true,
-    force: true,
-  });
+  stageVideoLicenses(join(runtimeDirectory, 'licenses'), join(stageDirectory, 'licenses'));
   cpSync(resolve(root, 'src-tauri/licenses'), join(stageDirectory, 'licenses'), {
     recursive: true,
     force: true,
@@ -67,7 +69,6 @@ export function stageInnoPayload({ root, target, version }) {
 
   for (const [source, name] of [
     ['vendor/vnt-core/LICENSE', 'vnt-core-LICENSE.txt'],
-    ['vendor/kvazaar/LICENSE', 'kvazaar-LICENSE.txt'],
     ['vendor/opus/COPYING', 'opus-COPYING.txt'],
     ['vendor/gpui/LICENSE-APACHE', 'GPUI-LICENSE-APACHE.txt'],
   ]) {

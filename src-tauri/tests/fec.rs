@@ -107,6 +107,7 @@ async fn negotiated_fec_repairs_udp_capture_and_tcp_forces_it_off() {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,

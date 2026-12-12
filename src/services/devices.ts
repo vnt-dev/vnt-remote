@@ -1,10 +1,11 @@
 import { parseAddr } from './address';
 import { connectionIdLabel } from './linkProfiles';
 import { validResolution } from './resolution';
-import type { ResolutionMode, Transport } from './api';
-import type { ColorDepth } from './prefs';
+import type { EncoderMode, ResolutionMode, Transport } from './api';
+import { TARGET_FPS_OPTIONS, validTargetBitrateKbps, type ColorDepth } from './prefs';
 
 export interface DeviceAdvanced {
+  encoderMode?: EncoderMode;
   chromaSampling?: '420' | '444';
   hdr?: boolean;
   mouseMode?: 'absolute' | 'relative';
@@ -56,6 +57,10 @@ function validDevice(d: unknown): d is SavedDevice {
     !!(value.serverNodeId ? connectionIdLabel(value.addr) : parseAddr(value.addr)) &&
     ['hybrid', 'tcp', 'quic', 'vnt'].includes(String(value.transport)) &&
     ['auto', 'h264', 'hevc', 'av1'].includes(String(value.protocol)) &&
+    (value.encoderMode === undefined ||
+      value.encoderMode === 'auto' ||
+      value.encoderMode === 'hardware' ||
+      value.encoderMode === 'software') &&
     [15, 16, 24, 32].includes(Number(value.colorDepth)) &&
     typeof value.colorDepth === 'number' &&
     ['none', 'scale', 'change'].includes(String(value.resolutionMode)) &&
@@ -67,13 +72,9 @@ function validDevice(d: unknown): d is SavedDevice {
       (key) => typeof value[key] === 'boolean',
     ) &&
     (value.audioPlaybackDevice === null || typeof value.audioPlaybackDevice === 'string') &&
-    [30, 60, 90, 144].includes(Number(value.fps)) &&
     typeof value.fps === 'number' &&
-    typeof value.bitrateKbps === 'number' &&
-    Number.isInteger(value.bitrateKbps) &&
-    value.bitrateKbps >= 1000 &&
-    value.bitrateKbps <= 500000 &&
-    value.bitrateKbps % 1000 === 0 &&
+    TARGET_FPS_OPTIONS.includes(value.fps) &&
+    validTargetBitrateKbps(value.bitrateKbps) &&
     typeof value.lastUsed === 'number' &&
     Number.isFinite(value.lastUsed) &&
     value.lastUsed >= 0 &&

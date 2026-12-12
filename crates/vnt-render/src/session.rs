@@ -39,6 +39,7 @@ struct Packet {
 struct Queue {
     packets: VecDeque<Packet>,
     closed: bool,
+    paused: bool,
     reset: bool,
     needs_keyframe: bool,
     epoch: u64,
@@ -53,8 +54,15 @@ impl Queue {
         was_open
     }
 
+    fn reset_decoder(&mut self) {
+        self.packets.clear();
+        self.reset = true;
+        self.needs_keyframe = true;
+        self.epoch += 1;
+    }
+
     fn push(&mut self, packet: Packet) -> bool {
-        if self.closed {
+        if self.closed || self.paused {
             return false;
         }
         let aged = self
@@ -63,10 +71,7 @@ impl Queue {
             .is_some_and(|old| old.received.elapsed() > Duration::from_millis(100));
         let overflow = self.packets.len() >= 8 || aged;
         if overflow {
-            self.packets.clear();
-            self.reset = true;
-            self.needs_keyframe = true;
-            self.epoch += 1;
+            self.reset_decoder();
         }
         if self.needs_keyframe && !packet.keyframe {
             return overflow;
@@ -144,6 +149,7 @@ impl Wake {
 impl Stream {
     fn new(
         config: StreamConfig,
+        held_picture: Option<ReadyFrame>,
         hardware: bool,
         devices: Arc<Devices>,
         request: Keyframe,
@@ -157,7 +163,7 @@ impl Stream {
             }),
             Condvar::new(),
         ));
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(held_picture));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let acquired = Arc::new(AtomicU64::new(0));
         let presented = acquired.clone();
@@ -166,7 +172,6 @@ impl Stream {
         let worker = std::thread::Builder::new().name(format!("video-decode-{}", config.stream_id)).spawn(move || {
             let downgrade = |reason: String| {
                 let notify = q.0.lock().unwrap().close();
-                *output.lock().unwrap() = None;
                 if notify { event(serde_json::json!({"type":"videoFormatDowngrade","streamId":cfg.stream_id,"generation":cfg.generation,"epoch":cfg.epoch,"reason":reason})); }
             };
             let mut decoder = None;
@@ -183,7 +188,7 @@ impl Stream {
                     let reset = std::mem::take(&mut state.reset);
                     (state.packets.pop_front(), reset,state.epoch)
                 };
-                if reset { decoder = None; arrivals.clear(); *output.lock().unwrap() = None; }
+                if reset { decoder = None; arrivals.clear(); }
                 let Some(packet) = packet else { continue; };
                 let current_gpu=devices.current();
                 if !Arc::ptr_eq(&current_gpu,&gpu) {decoder=None;gpu=current_gpu;}
@@ -271,13 +276,18 @@ pub struct WindowFrame {
     fps: u32,
     received: Instant,
     decoded: Instant,
-    pub stamp: [u64; 4],
+    /// Stream ID, generation, stream epoch, picture sequence and cursor revision.
+    pub stamp: [u64; 5],
     pub cursor_embedded: bool,
+    pub input_geometry_matches: bool,
 }
 
 impl WindowFrame {
     pub fn size(&self) -> (u32, u32) {
         (self.frame.info.width, self.frame.info.height)
+    }
+    pub fn is_held(&self) -> bool {
+        self.stamp[3] == 0
     }
     /// # Safety
     /// The target is borrowed from GPUI and belongs to the painter's device.
@@ -292,7 +302,7 @@ impl WindowFrame {
         unsafe {
             painter.paint(target, self.frame.clone(), &self.cursor, viewport)?;
         }
-        let sequence = self.stamp[2];
+        let sequence = self.stamp[3];
         if self.acquired.fetch_max(sequence, Ordering::AcqRel) < sequence {
             let submitted_us = vnt_proto::transport::now_us();
             let mut stats = self.stats.lock().unwrap();
@@ -355,7 +365,11 @@ impl Session {
         let (frame, received, decoded, sequence, trace) =
             stream.latest.lock().unwrap().as_ref()?.clone();
         let cursor_embedded = trace.frame.cursor_embedded;
-        let draw_cursor = self.show_remote_cursor.load(Ordering::Relaxed) && !cursor_embedded;
+        let input_geometry_matches = sequence != 0
+            || (frame.info.width, frame.info.height) == (stream.config.width, stream.config.height);
+        let draw_cursor = self.show_remote_cursor.load(Ordering::Relaxed)
+            && !cursor_embedded
+            && input_geometry_matches;
         let cursor = if draw_cursor {
             stream.cursor.overlay(cursor_embedded)
         } else {
@@ -365,6 +379,7 @@ impl Session {
             frame,
             cursor,
             cursor_embedded,
+            input_geometry_matches,
             trace,
             stats: stream.stats.clone(),
             fps: stream.config.fps,
@@ -374,6 +389,7 @@ impl Session {
             stamp: [
                 u64::from(id),
                 u64::from(stream.config.generation),
+                stream.config.epoch,
                 sequence,
                 if draw_cursor {
                     stream.cursor.revision
@@ -430,30 +446,34 @@ impl Session {
         } else if kind == "streamInfo" {
             if let Ok(config) = serde_json::from_value::<StreamConfig>(value.clone()) {
                 let mut streams = self.streams.lock().unwrap();
-                if streams
-                    .get(&config.stream_id)
-                    .is_some_and(|s| s.config.generation > config.generation)
-                {
+                let previous = streams.get(&config.stream_id);
+                if previous.is_some_and(|stream| {
+                    (stream.config.generation, stream.config.epoch)
+                        > (config.generation, config.epoch)
+                }) {
                     return;
                 }
-                if streams
-                    .get(&config.stream_id)
-                    .is_none_or(|s| s.config != config)
-                {
-                    let old = streams.remove(&config.stream_id);
-                    drop(streams);
-                    drop(old);
+                if previous.is_none_or(|stream| stream.config != config) {
+                    let held_picture = previous.and_then(|stream| {
+                        let (frame, received, decoded, _, trace) =
+                            stream.latest.lock().unwrap().as_ref()?.clone();
+                        // A held picture belongs to the retired decoder's statistics.
+                        Some((frame, received, decoded, 0, trace))
+                    });
                     let hardware = self.hardware_codecs.contains(&config.codec);
                     let id = config.stream_id;
                     let stream = Stream::new(
                         config,
+                        held_picture,
                         hardware,
                         self.devices.clone(),
                         self.request.clone(),
                         self.event.clone(),
                         self.wake.clone(),
                     );
-                    self.streams.lock().unwrap().insert(id, stream);
+                    let old = streams.insert(id, stream);
+                    drop(streams);
+                    drop(old);
                 }
             }
         } else if kind == "screensState" {
@@ -499,8 +519,9 @@ impl Session {
                     }
                 }
             }
-        } else if kind == "videoReset" || (kind == "desktopState" && value["ready"] == false) {
+        } else if kind == "videoReset" || kind == "desktopState" {
             let mut streams = self.streams.lock().unwrap();
+            let generation = value["generation"].as_u64();
             for stream in streams.values_mut() {
                 if value["streamId"]
                     .as_u64()
@@ -508,20 +529,25 @@ impl Session {
                 {
                     continue;
                 }
-                if value["generation"]
-                    .as_u64()
-                    .is_some_and(|generation| generation < stream.config.generation as u64)
-                {
+                let current = u64::from(stream.config.generation);
+                if generation.is_some_and(|generation| generation < current) {
                     continue;
                 }
                 let mut q = stream.queue.0.lock().unwrap();
-                q.packets.clear();
-                q.reset = true;
-                q.needs_keyframe = true;
-                q.epoch += 1;
                 if kind == "desktopState" {
+                    let Some(ready) = value["ready"].as_bool() else {
+                        continue;
+                    };
+                    if ready {
+                        if generation.is_none_or(|generation| generation == current) {
+                            q.paused = false;
+                        }
+                        continue;
+                    }
+                    q.paused = true;
                     *stream.latest.lock().unwrap() = None;
                 }
+                q.reset_decoder();
                 stream.cursor.hide();
                 stream.queue.1.notify_one();
             }
@@ -679,6 +705,93 @@ mod tests {
 
     #[test]
     #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
+    fn hevc_stream_reset_preserves_the_picture_until_a_new_keyframe() {
+        let session = Session::new(
+            Gpu::new().unwrap(),
+            Vec::new(),
+            Arc::new(|event| assert_ne!(event["type"], "rendererError", "{event}")),
+            Arc::new(|_, _| {}),
+        );
+        let config = |generation| {
+            serde_json::json!({"type":"streamInfo","streamId":1,"generation":generation,
+                "epoch":generation,"videoFormat":0,"codec":"hevc","width":192,"height":128,"fps":30})
+        };
+        let data = Bytes::from_static(include_bytes!("../fixtures/hevc.bin"));
+        session.text(config(1));
+        session.packet(1, 1, true, 1, data.clone());
+        until(|| session.window_frame(1).is_some());
+        let before = session.window_frame(1).unwrap();
+
+        session.text(config(2));
+        let held = session
+            .window_frame(1)
+            .expect("stream reset cleared the picture");
+        assert!(Arc::ptr_eq(&held.frame, &before.frame));
+        assert!(held.is_held() && held.input_geometry_matches);
+        assert_eq!(session.window_stats(1).unwrap().frames, 0);
+
+        session.packet(1, 1, true, 2, data.clone()); // Late frame from the retired generation.
+        session.packet(1, 2, false, 3, Bytes::from_static(&[0xff]));
+        assert!(session.streams.lock().unwrap()[&1]
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .packets
+            .is_empty());
+        assert!(Arc::ptr_eq(
+            &session.window_frame(1).unwrap().frame,
+            &before.frame
+        ));
+
+        session.packet(1, 2, true, 4, data.clone());
+        until(|| {
+            session
+                .window_frame(1)
+                .is_some_and(|frame| frame.frame.info.pts == 4)
+        });
+        session.text(serde_json::json!({"type":"videoReset","streamId":1,"generation":2}));
+        until(|| {
+            !session.streams.lock().unwrap()[&1]
+                .queue
+                .0
+                .lock()
+                .unwrap()
+                .reset
+        });
+        assert_eq!(session.window_frame(1).unwrap().frame.info.pts, 4);
+
+        session.text(
+            serde_json::json!({"type":"desktopState","streamId":1,"generation":2,"ready":false}),
+        );
+        assert!(session.window_frame(1).is_none());
+        session.packet(1, 2, true, 5, data.clone());
+        assert!(session.streams.lock().unwrap()[&1]
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .packets
+            .is_empty());
+        session.text(
+            serde_json::json!({"type":"desktopState","streamId":1,"generation":2,"ready":true}),
+        );
+        session.packet(1, 2, true, 6, data);
+        until(|| {
+            session
+                .window_frame(1)
+                .is_some_and(|frame| frame.frame.info.pts == 6)
+        });
+
+        session.text(
+            serde_json::json!({"type":"desktopState","streamId":1,"generation":2,"ready":false}),
+        );
+        session.text(config(3));
+        assert!(session.window_frame(1).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
     fn mismatched_extended_format_requests_one_scoped_downgrade_and_reopens_420() {
         for format in [1, 2, 3] {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -788,13 +901,12 @@ mod tests {
                 );
             }
         }
+        let before_resize = session.window_frame(1).unwrap();
         session.text(config(2, 256, 144));
         session.packet(1, 1, true, 20, data); // A late completion from the previous reference chain.
-        assert!(session.streams.lock().unwrap()[&1]
-            .latest
-            .lock()
-            .unwrap()
-            .is_none());
+        let held = session.window_frame(1).expect("resize cleared the picture");
+        assert!(Arc::ptr_eq(&held.frame, &before_resize.frame));
+        assert!(held.is_held() && !held.input_geometry_matches);
         session.packet(
             1,
             2,
@@ -803,18 +915,13 @@ mod tests {
             Bytes::from_static(include_bytes!("../fixtures/h264-resize.bin")),
         );
         until(|| {
-            session.streams.lock().unwrap()[&1]
-                .latest
-                .lock()
-                .unwrap()
-                .is_some()
+            session
+                .window_frame(1)
+                .is_some_and(|frame| !frame.is_held())
         });
-        {
-            let streams = session.streams.lock().unwrap();
-            let frame = streams[&1].latest.lock().unwrap();
-            let frame = &frame.as_ref().unwrap().0;
-            assert_eq!((frame.info.width, frame.info.height), (256, 144));
-        }
+        let resized = session.window_frame(1).unwrap();
+        assert_eq!(resized.size(), (256, 144));
+        assert!(resized.input_geometry_matches);
         session.text(
             serde_json::json!({"type":"desktopState","streamId":1,"generation":2,"ready":false}),
         );

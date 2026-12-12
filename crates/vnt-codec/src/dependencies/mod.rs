@@ -31,10 +31,18 @@ mod tests {
     use crate::{create_encoder, EncodeParams};
     #[test]
     fn encoder_bitstreams_have_verified_references_and_forced_resets() {
-        for (codec, hardware) in [Codec::H264, Codec::Hevc, Codec::Av1]
-            .into_iter()
-            .flat_map(|codec| [(codec, false), (codec, true)])
-        {
+        let capabilities = crate::probe_caps();
+        let mut encoders = vec![(Codec::H264, false)];
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            if capabilities
+                .iter()
+                .any(|cap| cap.codec == codec && cap.hardware)
+            {
+                encoders.push((codec, true));
+            }
+        }
+
+        for (codec, hardware) in encoders {
             let mut encoder = create_encoder(codec, hardware).unwrap();
             eprintln!("dependency parser: {codec:?}, encoder={}", encoder.name());
             let (width, height) = if hardware { (640, 480) } else { (128, 96) };

@@ -827,6 +827,7 @@ mod tests {
             ControlMessage::AuthResponse(pb::AuthResponse { proof: vec![1; 32] }),
             ControlMessage::AuthChallenge(pb::AuthChallenge { nonce: vec![1; 32] }),
             ControlMessage::Hello(pb::Hello {
+                encoder_mode: pb::EncoderMode::Hardware as i32,
                 chroma_sampling: 1,
                 hdr: false,
                 hevc_hdr: false,
@@ -857,6 +858,7 @@ mod tests {
                 }),
             }),
             ControlMessage::Welcome(pb::Welcome {
+                encoder_mode: pb::EncoderMode::Hardware as i32,
                 video_format_reason: String::new(),
                 video_format: 0,
                 system: crate::system::local() as i32,

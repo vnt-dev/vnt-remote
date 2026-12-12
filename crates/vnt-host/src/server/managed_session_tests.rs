@@ -127,7 +127,7 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
                 height: 150,
             }),
             fps: 30,
-            bitrate_kbps: 2000,
+            bitrate_kbps: 20000,
             hardware_encode: false,
             audio: false,
             view_only: true,
@@ -164,7 +164,7 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
             transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 30,
-            bitrate_kbps: 2000,
+            bitrate_kbps: 20000,
             ..Default::default()
         }))
         .await
@@ -182,7 +182,7 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         .unwrap();
     receiver.set_session(welcome.session_id);
     // Exercise authenticated whole-frame repair within the bounded 50 ms
-    // deadline. Deterministic recovery tests cover the minimum 20 ms budget.
+    // deadline at a link rate that can transmit all repair fragments.
     receiver.set_rtt(Some(25));
     let (tx, mut rx) = tokio::sync::mpsc::channel(128);
     receiver.set_recovery_sender(tx);
@@ -264,7 +264,12 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for RTX recovery: {:?}",
+            receiver.recovery_diagnostics()
+        )
+    });
     assert_eq!(
         receiver.recovery_stats(1).recovered_frames,
         1,
@@ -1373,7 +1378,7 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
     )
     .await
     .unwrap();
-    for case in 0..6 {
+    for case in 0..8 {
         let mut hello = pb::Hello {
             system: vnt_proto::system::local() as i32,
             proto_ver: vnt_proto::PROTO_VER,
@@ -1391,22 +1396,134 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             2 => hello.color_depth = 0,
             3 => hello.fec_version = 2,
             4 => hello.system = 0,
-            _ => hello.system = 999,
+            5 => hello.system = 999,
+            6 => hello.encoder_mode = 999,
+            _ => hello.encoder_mode = pb::EncoderMode::Hardware as i32,
         }
         let mut client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
             .await
             .unwrap();
         client.send(&ControlMessage::Hello(hello)).await.unwrap();
-        if (2..4).contains(&case) {
+        if matches!(case, 2 | 3 | 6 | 7) {
             vnt_net::auth::respond(&mut client, "handshake")
                 .await
                 .unwrap();
         }
-        assert!(matches!(
-            client.recv().await.unwrap(),
-            Some(ControlMessage::Denied(_))
-        ));
+        let Some(ControlMessage::Denied(denied)) = client.recv().await.unwrap() else {
+            panic!("invalid handshake case {case} was not denied");
+        };
+        if case == 7 {
+            assert!(denied.reason.contains("被控端已关闭硬件编码"));
+        }
     }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn software_only_session_uses_software_with_host_hardware_enabled() {
+    assert!(matches!(
+        vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Hevc, pb::EncoderMode::Software),
+        Err(vnt_codec::EncodeError::Unsupported)
+    ));
+    assert!(matches!(
+        vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Av1, pb::EncoderMode::Software),
+        Err(vnt_codec::EncodeError::Unsupported)
+    ));
+    let host = start(
+        Arc::new(crate::NoopEventSink),
+        ServerConfig {
+            password: "encoder-mode".into(),
+            port: 0,
+            monitor_index: 0,
+            region: None,
+            fps: 15,
+            bitrate_kbps: 2000,
+            hardware_encode: true,
+            audio: false,
+            view_only: true,
+            synthetic: true,
+            clipboard: crate::clipboard::ClipboardService::with_writer(Arc::new(|_, _| {})),
+        },
+    )
+    .await
+    .unwrap();
+    let mut av1_client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
+        .await
+        .unwrap();
+    av1_client
+        .send(&ControlMessage::Hello(pb::Hello {
+            encoder_mode: pb::EncoderMode::Software as i32,
+            system: vnt_proto::system::local() as i32,
+            proto_ver: vnt_proto::PROTO_VER,
+            desktop_effects: Some(Default::default()),
+            color_depth: 24,
+            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            codecs: vec![pb::Codec::Av1 as i32],
+            hardware_codecs: vec![pb::Codec::Av1 as i32],
+            fps: 15,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    vnt_net::auth::respond(&mut av1_client, "encoder-mode")
+        .await
+        .unwrap();
+    let Some(ControlMessage::Denied(denied)) = recv(&mut av1_client).await.unwrap() else {
+        panic!("software AV1 request was not denied");
+    };
+    assert!(denied.reason.contains("AV1 需要硬件编码"));
+
+    let mut client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
+        .await
+        .unwrap();
+    client
+        .send(&ControlMessage::Hello(pb::Hello {
+            encoder_mode: pb::EncoderMode::Software as i32,
+            system: vnt_proto::system::local() as i32,
+            proto_ver: vnt_proto::PROTO_VER,
+            desktop_effects: Some(Default::default()),
+            color_depth: 24,
+            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            codecs: vec![pb::Codec::H264 as i32],
+            hardware_codecs: vec![pb::Codec::H264 as i32],
+            fps: 15,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    vnt_net::auth::respond(&mut client, "encoder-mode")
+        .await
+        .unwrap();
+    let Some(ControlMessage::Welcome(welcome)) = recv(&mut client).await.unwrap() else {
+        panic!("software-only negotiation did not succeed");
+    };
+    assert_eq!(welcome.encoder_mode(), pb::EncoderMode::Software);
+    assert!(!welcome.hardware);
+    assert!(welcome.screens.iter().all(|screen| !screen.hardware));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut video = false;
+        let mut stats_received = false;
+        while !video || !stats_received {
+            match recv(&mut client).await.unwrap().unwrap() {
+                ControlMessage::VideoFrame(frame) => video = !frame.data.is_empty(),
+                ControlMessage::StatsReport(report) => {
+                    if let Some(encoder) = report.encoder {
+                        assert!(!encoder.hardware, "{}", encoder.name);
+                        let expected = if cfg!(windows) { "x264" } else { "openh264" };
+                        assert_eq!(encoder.name, expected);
+                        stats_received = true;
+                    }
+                }
+                ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("software-encoded video and runtime encoder metadata");
+    drop(client);
     host.stop().await;
 }
 

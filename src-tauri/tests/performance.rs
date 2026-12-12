@@ -130,6 +130,7 @@ async fn measure(
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,
@@ -540,6 +541,7 @@ async fn bench_config_with_fec(
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -878,7 +880,7 @@ async fn local_high_fps_measurement() {
 async fn throughput_matrix() {
     let capture = (2560u32, 1440u32); // native resolution of the development host
     let fps = 60u32;
-    let cases: Vec<(Vec<String>, bool, Transport, Vec<u32>)> = vec![
+    let mut cases: Vec<(Vec<String>, bool, Transport, Vec<u32>)> = vec![
         (
             vec!["h264".into()],
             true,
@@ -891,15 +893,20 @@ async fn throughput_matrix() {
             Transport::Hybrid,
             vec![8000, 16000],
         ),
-        (
-            vec!["av1".into()],
-            false,
-            Transport::Hybrid,
-            vec![8000, 16000],
-        ),
-        (vec!["hevc".into()], false, Transport::Hybrid, vec![8000]),
         (vec!["h264".into()], true, Transport::Tcp, vec![8000, 16000]),
     ];
+    let capabilities = vnt_codec::probe_caps();
+    for (codec, name, bitrates) in [
+        (vnt_proto::Codec::Hevc, "hevc", vec![8000]),
+        (vnt_proto::Codec::Av1, "av1", vec![8000, 16000]),
+    ] {
+        if capabilities
+            .iter()
+            .any(|cap| cap.codec == codec && cap.hardware)
+        {
+            cases.push((vec![name.into()], true, Transport::Hybrid, bitrates));
+        }
+    }
     let mut lines = Vec::new();
     for (codecs, hardware, transport, bitrates) in cases {
         for bitrate_kbps in bitrates {

@@ -10,6 +10,7 @@ import {
 
 export type Transport = 'hybrid' | 'tcp' | 'quic' | 'vnt';
 export type ResolutionMode = 'none' | 'scale' | 'change';
+export type EncoderMode = 'auto' | 'hardware' | 'software';
 
 export interface LinkConfig {
   id: string;
@@ -150,6 +151,7 @@ export interface ClipboardTransfer {
 }
 
 export interface ConnectionParams {
+  encoderMode?: EncoderMode;
   chromaSampling?: '420' | '444';
   hdr?: boolean;
   mouseMode?: 'absolute' | 'relative';

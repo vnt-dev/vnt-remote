@@ -277,7 +277,7 @@ fn attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
-/// 探测本机 MF 编码能力（硬件 AV1/HEVC/H264 + 微软软件 H264）。
+/// 探测本机 MF 硬件编码能力。
 pub fn probe_caps() -> Vec<EncoderCap> {
     probe_caps_for(&[
         vnt_proto::Codec::Av1,
@@ -303,20 +303,6 @@ pub(crate) fn probe_caps_for(codecs: &[vnt_proto::Codec]) -> Vec<EncoderCap> {
                 name: "MF hardware encoder".into(),
             });
         }
-    }
-    if codecs.contains(&vnt_proto::Codec::H264)
-        && enum_names(vnt_proto::Codec::H264, false)
-            .iter()
-            .any(|n| n.contains("Microsoft"))
-    {
-        caps.push(EncoderCap {
-            hevc_hdr: false,
-            hevc_hdr444: false,
-            hevc444: false,
-            codec: vnt_proto::Codec::H264,
-            hardware: false,
-            name: "MF: Microsoft H.264 Encoder".into(),
-        });
     }
     caps
 }
@@ -547,36 +533,16 @@ impl OutputProgress {
 static MFT_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl MfEncoder {
-    /// 按能力优先级创建：硬件 → 微软软件 H264。
+    /// 创建对应格式的硬件 MFT。
     pub fn new(codec: vnt_proto::Codec) -> Result<Self, EncodeError> {
-        Self::new_selected(codec, true)
-    }
-
-    pub(crate) fn new_selected(
-        codec: vnt_proto::Codec,
-        hardware: bool,
-    ) -> Result<Self, EncodeError> {
         com_init_on_this_thread();
         ensure_mf_started();
         let _guard = MFT_CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let hardware_encoder = if hardware {
-            enum_activates(codec, true)
-                .into_iter()
-                .find(|(name, _)| !name.contains("Microsoft"))
-                .map(|(name, activate)| (name, activate, true))
-        } else {
-            None
-        };
-        let (name, activate, hardware) = match hardware_encoder {
-            Some(encoder) => encoder,
-            None if codec == vnt_proto::Codec::H264 => enum_activates(codec, false)
-                .into_iter()
-                .find(|(name, _)| name.contains("Microsoft"))
-                .map(|(name, activate)| (name, activate, false))
-                .ok_or_else(|| EncodeError::Create(format!("无可用 {codec:?} MFT 编码器")))?,
-            None => return Err(EncodeError::Create(format!("无可用 {codec:?} 硬件编码器"))),
-        };
+        let (name, activate) = enum_activates(codec, true)
+            .into_iter()
+            .find(|(name, _)| !name.contains("Microsoft"))
+            .ok_or_else(|| EncodeError::Create(format!("无可用 {codec:?} 硬件编码器")))?;
 
         let activated = unsafe { activate.ActivateObject::<IMFTransform>() };
         pin_loaded_intel_control_module();
@@ -605,13 +571,13 @@ impl MfEncoder {
             None
         };
 
-        log::info!("MfEncoder 创建: {name} (hw={hardware}, async={is_async})");
+        log::info!("MfEncoder 创建: {name} (hw=true, async={is_async})");
         Ok(Self {
             wait_timer: WaitTimer::default(),
             gpu: None,
             gpu_disabled: false,
             codec,
-            hardware,
+            hardware: true,
             name,
             transform: SendPtr(transform),
             codec_api,

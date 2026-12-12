@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -19,10 +19,12 @@ function makeRepositoryFixture() {
   write('src-tauri/binaries/vnt-service-x86_64-pc-windows-msvc.exe', 'service');
   write('src-tauri/native-runtime/avcodec-61.dll', 'codec');
   write('src-tauri/native-runtime/avutil-59.dll', 'util');
+  write('src-tauri/native-runtime/vnt-x264-worker.exe', 'x264 worker');
+  write('src-tauri/native-runtime/licenses/x264-worker/COPYING', 'x264 worker license');
   write('src-tauri/native-runtime/licenses/VPL.txt', 'VPL license');
+  write('src-tauri/native-runtime/licenses/x265-COPYING.txt', 'x265 license');
   write('src-tauri/licenses/openh264-LICENSE.txt', 'OpenH264 license');
   write('vendor/vnt-core/LICENSE', 'vnt license');
-  write('vendor/kvazaar/LICENSE', 'kvazaar license');
   write('vendor/opus/COPYING', 'opus license');
   write('vendor/gpui/LICENSE-APACHE', 'GPUI license');
   return root;
@@ -48,6 +50,13 @@ describe('Inno Setup packaging', () => {
     );
     expect(readFileSync(join(result.stageDirectory, 'vnt-service.exe'), 'utf8')).toBe('service');
     expect(readFileSync(join(result.stageDirectory, 'avcodec-61.dll'), 'utf8')).toBe('codec');
+    expect(existsSync(join(result.stageDirectory, 'licenses/x265-COPYING.txt'))).toBe(false);
+    expect(readFileSync(join(result.stageDirectory, 'vnt-x264-worker.exe'), 'utf8')).toBe(
+      'x264 worker',
+    );
+    expect(readFileSync(join(result.stageDirectory, 'licenses/x264-worker/COPYING'), 'utf8')).toBe(
+      'x264 worker license',
+    );
     expect(readFileSync(join(result.stageDirectory, 'licenses/VPL.txt'), 'utf8')).toBe(
       'VPL license',
     );

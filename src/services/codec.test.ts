@@ -48,6 +48,10 @@ it('enables the full HDR444 combination only after its own hardware probe', () =
     chroma444: true,
     hdr: true,
   });
+  expect(videoFormatAvailability(caps, true, 'hevc', true, '444', 'software')).toMatchObject({
+    chroma444: false,
+    hdr: false,
+  });
   for (const [hardware, codec] of [
     [false, 'auto'],
     [true, 'h264'],

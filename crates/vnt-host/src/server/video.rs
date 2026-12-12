@@ -9,10 +9,10 @@ use tokio_util::sync::CancellationToken;
 /// retain independent output. A VT encoder without a waker becomes synchronous.
 pub(super) fn create_encoder(
     codec: vnt_proto::Codec,
-    hardware: bool,
+    mode: vnt_proto::pb::EncoderMode,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Box<dyn vnt_codec::VideoEncoder>, vnt_codec::EncodeError> {
-    let mut encoder = vnt_codec::create_encoder(codec, hardware)?;
+    let mut encoder = vnt_codec::create_encoder_for_mode(codec, mode)?;
     encoder.set_waker(wake.clone());
     Ok(encoder)
 }
@@ -49,7 +49,8 @@ mod tests {
                 let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = tx.send(());
                 });
-                let mut encoder = create_encoder(codec, true, &wake).unwrap();
+                let mut encoder =
+                    create_encoder(codec, vnt_proto::pb::EncoderMode::Auto, &wake).unwrap();
                 assert!(encoder.is_hardware() && encoder.independent_output());
                 let params = vnt_codec::EncodeParams::new(320, 240, 60, 1000);
                 encoder.configure(&params).unwrap();

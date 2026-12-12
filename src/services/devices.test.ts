@@ -57,6 +57,14 @@ it('accepts old device records and preserves device-specific target sizes', () =
   expect(() => parseDevices(encode({ ...device, targetResolution: 'broken' }))).toThrow();
 });
 
+it('preserves the host encoder mode and accepts presets saved without it', () => {
+  expect(parseDevices(encode(device))[0]!.encoderMode).toBeUndefined();
+  for (const encoderMode of ['auto', 'hardware', 'software']) {
+    expect(parseDevices(encode({ ...device, encoderMode }))[0]!.encoderMode).toBe(encoderMode);
+  }
+  expect(() => parseDevices(encode({ ...device, encoderMode: 'unknown' }))).toThrow();
+});
+
 it.each(['192.168.1.10', '192.168.1.10:31000', 'example.com', 'example.com:31000', '[::1]:31000'])(
   'preserves supported addresses on save and reload: %s',
   (addr) => {

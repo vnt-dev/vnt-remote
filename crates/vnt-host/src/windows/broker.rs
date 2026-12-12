@@ -970,6 +970,7 @@ async fn session(
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
         || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || pb::EncoderMode::try_from(hello.encoder_mode).is_err()
         || !(1..=144).contains(&hello.fps)
         || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || transport.is_err()
@@ -2274,10 +2275,23 @@ mod startup_tests {
         vnt_net::auth::respond(&mut relay, "budget-relay-test")
             .await
             .unwrap();
-        assert!(matches!(
-            relay.recv().await.unwrap(),
-            Some(ControlMessage::Welcome(_))
-        ));
+        let Some(ControlMessage::Welcome(welcome)) = relay.recv().await.unwrap() else {
+            panic!("software H.264 handshake did not complete");
+        };
+        assert_eq!(welcome.encoder_name, "x264");
+        let initial_epoch = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match relay.recv().await.unwrap().unwrap() {
+                    ControlMessage::VideoFrame(frame) if frame.keyframe => {
+                        break frame.dependencies.unwrap().epoch;
+                    }
+                    ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("software H.264 did not produce a keyframe");
 
         // Reuse the service's control dispatch, not a direct agent-only send.
         // The outer screen router computes this payload share from its wire budget.
@@ -2290,11 +2304,18 @@ mod startup_tests {
             relay.send(&message).await.unwrap();
         }
         let applied = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut restarted = false;
             loop {
                 match relay.recv().await.unwrap().unwrap() {
+                    ControlMessage::StreamReset(config) => {
+                        assert!(config.epoch > initial_epoch);
+                        restarted = true;
+                    }
                     ControlMessage::StatsReport(stats) if stats.applied_bitrate_kbps == 3000 => {
-                        assert_eq!(stats.target_fps, 30);
                         assert_eq!(stats.applied_fps, 30);
+                        assert_eq!(stats.target_fps, 30);
+                        assert_eq!(stats.target_bitrate_kbps, 3000);
+                        assert!(restarted);
                         break;
                     }
                     ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
@@ -2315,7 +2336,7 @@ mod startup_tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        applied.expect("service relay discarded the connection scheduler's encoder budget");
+        applied.expect("service relay did not reach the expected rate and pacing");
     }
 
     #[test]

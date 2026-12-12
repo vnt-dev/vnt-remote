@@ -24,6 +24,8 @@ Mac 编码最多两个未消费任务，采集只保留最新原始帧；编码�
 
 v4 的 `StatsReport` 可选增加 `EncoderStatus` 字段（tag 10），包含实际运行实例名称、硬件标志及回退原因；缺省字段表示旧版状态，未识别字段按 protobuf 兼容规则忽略。客户端将状态连同 stream generation 转发并过滤过时代次，协商能力名只作为首个运行时统计前的临时显示。
 
+会话编码方式通过握手确认，实际运行实例继续由 `StatsReport.encoder` 上报。[会话编码方式](../feature/2026-12-11-session-encoder-mode.md)
+
 4:4:4 必须验证编码输出、硬解和 GPU 导入三个环节。Mac 完整色度采集、Windows NVENC/AYUV、FFmpeg 解码 profile、颜色与依赖分析共同扩展，失败后本次连接保持 4:2:0，避免振荡。
 
 ## 关联笔记审计

@@ -81,6 +81,7 @@ async fn lan_negotiation_and_video() {
                 port: std::env::var("VNT_LAN_PORT").unwrap().parse().unwrap(),
                 password: std::env::var("VNT_LAN_PASSWORD").unwrap(),
                 codecs: vec![codec.into()],
+                encoder_mode: Default::default(),
                 hardware_codecs: if cap["hardware"] == true {
                     vec![codec.into()]
                 } else {

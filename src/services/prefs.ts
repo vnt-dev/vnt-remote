@@ -1,4 +1,47 @@
 import { validResolution, SCREEN_RESOLUTION } from './resolution';
+
+export const TARGET_FPS_OPTIONS: readonly number[] = [30, 60, 90, 144];
+export const VIDEO_TARGETS_PREF_KEY = 'vnt.videoTargets';
+
+interface VideoTargets {
+  fps: number;
+  bitrateKbps: number;
+}
+
+const DEFAULT_VIDEO_TARGETS: VideoTargets = { fps: 60, bitrateKbps: 30000 };
+
+export function validTargetBitrateKbps(value: unknown): value is number {
+  return typeof value === 'number' && value >= 1000 && value <= 500000 && value % 1000 === 0;
+}
+
+export function loadVideoTargetsPref(): VideoTargets {
+  try {
+    const stored: Partial<VideoTargets> | null = JSON.parse(
+      localStorage.getItem(VIDEO_TARGETS_PREF_KEY) ?? 'null',
+    );
+    const { fps, bitrateKbps } = stored ?? {};
+    return {
+      fps:
+        typeof fps === 'number' && TARGET_FPS_OPTIONS.includes(fps)
+          ? fps
+          : DEFAULT_VIDEO_TARGETS.fps,
+      bitrateKbps: validTargetBitrateKbps(bitrateKbps)
+        ? bitrateKbps
+        : DEFAULT_VIDEO_TARGETS.bitrateKbps,
+    };
+  } catch {
+    return { ...DEFAULT_VIDEO_TARGETS };
+  }
+}
+
+export function saveVideoTargetsPref(targets: VideoTargets) {
+  try {
+    localStorage.setItem(VIDEO_TARGETS_PREF_KEY, JSON.stringify(targets));
+  } catch {
+    /* 本次生效 */
+  }
+}
+
 export type ChromaSampling = '420' | '444';
 export function loadChromaSamplingPref(): ChromaSampling {
   try {

@@ -5486,6 +5486,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7329,7 +7338,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vnt-android"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "android_logger",
  "bytes",
@@ -7349,7 +7358,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-audio"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "cc",
  "cmake",
@@ -7365,7 +7374,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-capture"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "log",
  "screencap",
@@ -7379,7 +7388,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-client"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "bytes",
  "futures-util",
@@ -7396,7 +7405,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-clip"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -7414,16 +7423,20 @@ dependencies = [
 
 [[package]]
 name = "vnt-codec"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "cc",
- "cmake",
  "env_logger",
  "log",
  "memchr",
  "openh264",
+ "ruzstd",
  "screencap",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "vnt-capture",
  "vnt-macos",
@@ -7482,7 +7495,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-host"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7515,7 +7528,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-input"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "log",
  "serde_json",
@@ -7526,7 +7539,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-link"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "anyhow",
  "hostname",
@@ -7543,7 +7556,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-macos"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "cc",
  "serde",
@@ -7552,7 +7565,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-net"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "argon2",
  "bytes",
@@ -7576,7 +7589,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-proto"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "getrandom 0.3.4",
  "hmac",
@@ -7590,7 +7603,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-remote"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -7632,7 +7645,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-render"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "anyhow",
  "block2 0.6.2",

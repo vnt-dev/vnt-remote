@@ -16,15 +16,19 @@ function fixture(mac) {
     mkdirSync(join(sdkPath, directory), { recursive: true });
   for (const file of mac
     ? ['libavcodec.63.dylib', 'libavutil.61.dylib']
-    : ['avcodec-63.dll', 'avutil-61.dll', 'libvpl.dll'])
+    : ['avcodec-63.dll', 'avutil-61.dll', 'libvpl.dll', 'vnt-x264-worker.exe'])
     writeFileSync(join(sdkPath, mac ? 'lib' : 'bin', file), file);
   writeFileSync(join(sdkPath, 'runtime', 'vcruntime140.dll'), 'CRT');
   writeFileSync(join(sdkPath, 'licenses', 'FFmpeg-LGPL-2.1.txt'), 'license');
   writeFileSync(join(sdkPath, 'licenses', 'VPL.txt'), 'VPL license');
+  if (!mac) {
+    mkdirSync(join(sdkPath, 'licenses', 'x264-worker'));
+    writeFileSync(join(sdkPath, 'licenses', 'x264-worker', 'COPYING'), 'x264 worker license');
+  }
   return { sdkPath, output };
 }
 describe('native video distribution', () => {
-  it('ships Windows decoder DLLs and app-local CRT beside the executable', () => {
+  it('ships the worker, Windows decoder DLLs, and app-local CRT beside the app', () => {
     const { sdkPath, output } = fixture(false);
     stageVideoRuntime(output, { sdkPath, mac: false });
     expect(readdirSync(output).sort()).toEqual([
@@ -33,6 +37,7 @@ describe('native video distribution', () => {
       'libvpl.dll',
       'licenses',
       'vcruntime140.dll',
+      'vnt-x264-worker.exe',
     ]);
     expect(readFileSync(join(output, 'licenses', 'FFmpeg-LGPL-2.1.txt'), 'utf8')).toBe('license');
   });

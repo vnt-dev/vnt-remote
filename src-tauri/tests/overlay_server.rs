@@ -125,6 +125,7 @@ async fn vnts_auto_group_device_sync_passwordless_password_and_fec_video() {
             port: 29875,
             password: password.into(),
             codecs: vec!["h264".into()],
+            encoder_mode: Default::default(),
             hardware_codecs: vec![],
             fps: 30,
             bitrate_kbps: 8000,

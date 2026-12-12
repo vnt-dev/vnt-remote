@@ -42,7 +42,7 @@ impl EncoderCap {
 }
 
 /// 全硬件 AV1 > HEVC > H264 > 单方硬件 HEVC > H264 >
-/// 纯软件 H264 > HEVC > 单方硬件 AV1 > 纯软件 AV1。
+/// 纯软件 H264 > HEVC > 单方硬件 AV1。AV1 软件编码不参与协商。
 fn score(cap: &EncoderCap, hardware_decode: bool) -> u32 {
     match (cap.codec, cap.hardware, hardware_decode) {
         (Codec::Av1, true, true) => 9,
@@ -52,8 +52,8 @@ fn score(cap: &EncoderCap, hardware_decode: bool) -> u32 {
         (Codec::H264, true, false) | (Codec::H264, false, true) => 5,
         (Codec::H264, false, false) => 4,
         (Codec::Hevc, false, false) => 3,
-        (Codec::Av1, true, false) | (Codec::Av1, false, true) => 2,
-        (Codec::Av1, false, false) => 1,
+        (Codec::Av1, true, false) => 2,
+        (Codec::Av1, false, _) => 0,
     }
 }
 
@@ -73,6 +73,7 @@ pub fn negotiate_with_decoder_hardware(
 ) -> Option<EncoderCap> {
     server_caps
         .iter()
+        .filter(|c| c.codec != Codec::Av1 || c.hardware)
         .filter(|c| client_codecs.is_empty() || client_codecs.contains(&c.codec))
         .max_by_key(|c| score(c, client_hardware_codecs.contains(&c.codec)))
         .cloned()
@@ -398,6 +399,15 @@ mod tests {
     }
 
     #[test]
+    fn software_av1_encoder_is_never_negotiated() {
+        let caps = [cap(Codec::Av1, false)];
+        assert!(negotiate(&caps, &all()).is_none());
+
+        let caps = [cap(Codec::Av1, false), cap(Codec::H264, false)];
+        assert_eq!(negotiate(&caps, &all()), Some(cap(Codec::H264, false)));
+    }
+
+    #[test]
     fn no_intersection_none() {
         let caps = [cap(Codec::Hevc, true)];
         assert!(negotiate(&caps, &[Codec::H264]).is_none());
@@ -418,8 +428,6 @@ mod tests {
             (Codec::H264, false, false),
             (Codec::Hevc, false, false),
             (Codec::Av1, true, false),
-            (Codec::Av1, false, true),
-            (Codec::Av1, false, false),
         ];
         for (index, &(codec, encode_hw, decode_hw)) in ranked.iter().enumerate() {
             for &(other_codec, other_encode_hw, other_decode_hw) in &ranked[index + 1..] {
@@ -462,11 +470,7 @@ mod tests {
 
     #[test]
     fn explicit_codec_stays_selected_and_prefers_hardware_encoding() {
-        let caps = [
-            cap(Codec::H264, true),
-            cap(Codec::Av1, true),
-            cap(Codec::Av1, false),
-        ];
+        let caps = [cap(Codec::H264, true), cap(Codec::Av1, true)];
         for hardware in [vec![], all().to_vec()] {
             assert_eq!(
                 negotiate_with_decoder_hardware(&caps, &[Codec::Av1], &hardware),

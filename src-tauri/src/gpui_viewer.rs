@@ -149,7 +149,7 @@ struct VideoPaint {
     stream: u32,
     layout: Option<Layout>,
     viewport: Viewport,
-    last_frame: Option<[u64; 4]>,
+    last_frame: Option<[u64; 5]>,
     submitted: u64,
     embedded_cursor: bool,
     error: Option<String>,
@@ -229,10 +229,14 @@ impl VideoPaint {
         }
         match unsafe { frame.paint(painter, target.target, viewport) } {
             Ok(()) => {
-                self.viewport = viewport;
+                self.viewport = if frame.input_geometry_matches {
+                    viewport
+                } else {
+                    Viewport::default()
+                };
                 self.embedded_cursor = frame.cursor_embedded;
                 let previous = self.last_frame.replace(frame.stamp);
-                if previous.is_none_or(|old| old[..3] != frame.stamp[..3]) {
+                if !frame.is_held() && previous.is_none_or(|old| old[..4] != frame.stamp[..4]) {
                     self.submitted += 1;
                 }
                 true
@@ -279,7 +283,7 @@ struct Viewer {
     relative_pointer: Option<platform::RelativePointer>,
     refresh_at: Instant,
     heartbeat: Instant,
-    latest: Option<[u64; 4]>,
+    latest: Option<[u64; 5]>,
     fps: u64,
     previous_submitted: u64,
     minimized: bool,

@@ -17,7 +17,7 @@ Status: implemented
 ## 关联笔记审计
 
 - [媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)：部分重叠，持有 OUT_DIR 隔离、发布运行库和开发入口约束；本篇补充测试 DLL 的具体搜索目录，互链保留。
-- [SVT 原生构建](2026-12-07-svt-release-build.md)：相关但独立，修复汇编器 CodeView 崩溃；该项本轮已通过，加载失败发生在其后，不改变 SVT 配置决定。
+- [SVT 原生构建历史快照](../../archived/bug-fix/2026-12-07-svt-release-build.md)：记录较早的汇编器 CodeView 崩溃；SVT 依赖现由[AV1 软件编码移除](../simplification/2026-12-12-remove-av1-software-encoder.md)取代，Cargo 运行库目录约束仍适用于当前原生依赖。
 - [Windows SDK 工具顺序](2026-12-07-windows-sdk-tool-order.md)：不改变 MSVC 与 MSYS2 的选择；本轮 SDK 编译成功，保留原决定。
 - [手动 Checks](../process/2026-12-07-manual-checks.md)：继续复用完整双平台任务验证当前提交；macOS 首轮因 runner 容量取消，不归类为代码失败。没有相关 rejected 或 archived 记录。
 

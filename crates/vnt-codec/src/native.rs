@@ -352,6 +352,21 @@ struct ActiveEncoder {
 
 type OpenedEncoder = (Box<dyn VideoEncoder>, bool);
 
+fn prepare_backend(
+    hardware_only: bool,
+    open: impl FnOnce() -> Result<OpenedEncoder, EncodeError>,
+) -> Result<OpenedEncoder, EncodeError> {
+    let (mut encoder, quality_applied) = open()?;
+    if hardware_only && !encoder.is_hardware() {
+        return Err(EncodeError::Create(format!(
+            "{} 是软件编码器",
+            encoder.name()
+        )));
+    }
+    encoder.force_keyframe()?;
+    Ok((encoder, quality_applied))
+}
+
 fn open_backend(
     backend: Backend,
     codec: vnt_proto::Codec,
@@ -392,18 +407,17 @@ fn open_backend_for_source(
         Backend::Mf => Box::new(mf::MfEncoder::new(codec)?),
         Backend::Software => super::create_encoder(codec, false)?,
     };
-    encoder.reconfigure(
-        &EncodeParams {
-            peak_bitrate_kbps: 0,
-            ..*params
-        },
-        quality,
-    )?;
+    let mut effective = *params;
+    if backend == Backend::Mf {
+        effective.peak_bitrate_kbps = 0;
+    }
+    encoder.reconfigure(&effective, quality)?;
     Ok((encoder, false))
 }
 
 pub struct WindowsEncoder {
     codec: vnt_proto::Codec,
+    hardware_only: bool,
     active: Option<ActiveEncoder>,
     params: Option<EncodeParams>,
     quality: QualityTier,
@@ -412,9 +426,10 @@ pub struct WindowsEncoder {
     vbr_failed: bool,
 }
 impl WindowsEncoder {
-    pub fn new(codec: vnt_proto::Codec) -> Self {
+    pub fn new(codec: vnt_proto::Codec, hardware_only: bool) -> Self {
         Self {
             codec,
+            hardware_only,
             active: None,
             params: None,
             quality: QualityTier::Speed,
@@ -452,6 +467,9 @@ impl WindowsEncoder {
         params.validate()?;
         let mut failure = EncodeError::Unsupported;
         for backend in [Backend::Native, Backend::Mf, Backend::Software] {
+            if self.hardware_only && backend == Backend::Software {
+                break;
+            }
             if backend == Backend::Native && !native {
                 continue;
             }
@@ -460,9 +478,8 @@ impl WindowsEncoder {
             if backend != Backend::Native && (params.hdr || params.full_chroma) {
                 break;
             }
-            match open(backend, self.codec, params, quality).and_then(|(mut encoder, result)| {
-                encoder.force_keyframe()?;
-                Ok((encoder, result))
+            match prepare_backend(self.hardware_only, || {
+                open(backend, self.codec, params, quality)
             }) {
                 Ok((encoder, quality_applied)) => {
                     if backend != Backend::Native {
@@ -504,7 +521,7 @@ impl WindowsEncoder {
             return self.select_with(params, quality, true, open);
         };
         let mut effective = *params;
-        if active.backend != Backend::Native {
+        if active.backend == Backend::Mf {
             effective.peak_bitrate_kbps = 0;
         }
         match active.encoder.reconfigure(&effective, quality) {
@@ -524,12 +541,12 @@ impl WindowsEncoder {
                     Backend::Software => &[],
                 };
                 for &backend in candidates {
-                    let replacement = open(backend, self.codec, params, quality).and_then(
-                        |(mut encoder, result)| {
-                            encoder.force_keyframe()?;
-                            Ok((encoder, result))
-                        },
-                    );
+                    if self.hardware_only && backend == Backend::Software {
+                        break;
+                    }
+                    let replacement = prepare_backend(self.hardware_only, || {
+                        open(backend, self.codec, params, quality)
+                    });
                     match replacement {
                         Ok((encoder, quality_applied)) => {
                             log::warn!(
@@ -870,7 +887,7 @@ mod tests {
 
     #[test]
     fn native_success_never_constructs_mf() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let params = EncodeParams::new(1280, 720, 30, 8000);
         let mut calls = Vec::new();
         let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
@@ -888,7 +905,7 @@ mod tests {
 
     #[test]
     fn unavailable_native_uses_mf_before_software() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let params = EncodeParams::new(1280, 720, 30, 8000);
         let mut calls = Vec::new();
         let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
@@ -910,7 +927,7 @@ mod tests {
 
     #[test]
     fn failed_mf_fallback_reaches_same_codec_software() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let params = EncodeParams::new(1280, 720, 30, 8000);
         let mut calls = Vec::new();
         let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
@@ -931,8 +948,39 @@ mod tests {
     }
 
     #[test]
+    fn hardware_only_rejects_software_at_start_and_during_recovery() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::H264, true);
+        let params = EncodeParams::new(1280, 720, 30, 8000);
+        let mut open = |backend, _, _: &EncodeParams, _| match backend {
+            Backend::Native => Err(EncodeError::Unsupported),
+            // The H.264 MFT constructor may return a software encoder.
+            Backend::Mf => Ok(fake_open(Backend::Software)),
+            Backend::Software => panic!("hardware-only selected a software backend"),
+        };
+        assert!(encoder
+            .select_with(&params, QualityTier::Speed, true, &mut open)
+            .is_err());
+        assert!(encoder.active.is_none());
+
+        encoder.params = Some(params);
+        encoder.active = Some(ActiveEncoder {
+            backend: Backend::Native,
+            encoder: Box::new(FakeEncoder {
+                backend: Backend::Native,
+                fail_reconfigure: true,
+                keyframe: false,
+            }),
+        });
+        assert!(encoder
+            .reconfigure_with(&params, QualityTier::Balanced, &mut open)
+            .is_err());
+        assert!(encoder.recover_with(&mut open).is_err());
+        assert!(encoder.native_active());
+    }
+
+    #[test]
     fn runtime_native_reconfigure_failure_falls_back_after_compatibility_check() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let mut old_params = EncodeParams::new(1280, 720, 30, 8000);
         encoder.params = Some(old_params);
         encoder.active = Some(ActiveEncoder {
@@ -970,7 +1018,7 @@ mod tests {
 
     #[test]
     fn recovery_during_encode_marks_a_new_stream_and_forces_a_keyframe() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let params = EncodeParams::new(1280, 720, 30, 8000);
         let mut open = |backend: Backend, _, _: &EncodeParams, _| Ok(fake_open(backend));
         encoder
@@ -988,7 +1036,7 @@ mod tests {
 
     #[test]
     fn hdr_native_failure_never_downgrades_through_mf() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let mut params = EncodeParams::new(1280, 720, 30, 8000);
         params.hdr = true;
         let mut calls = Vec::new();
@@ -1007,7 +1055,7 @@ mod tests {
     #[test]
     #[ignore = "requires an installed Windows NVENC, QSV, or AMF driver"]
     fn windows_encoder_initializes_and_encodes_with_native_backend() {
-        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc, false);
         let params = EncodeParams::new(1920, 1080, 30, 8000);
         encoder.configure(&params).unwrap();
         assert_eq!(

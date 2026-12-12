@@ -3,7 +3,7 @@ name = "vnt-codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "vnt-remote video encoding: Media Foundation HW + H264/HEVC/AV1 SW fallback"
+description = "vnt-remote video encoding: hardware codecs + software H.264"
 
 [dependencies]
 thiserror = { workspace = true }
@@ -14,10 +14,15 @@ memchr = "2"
 yuv = "0.8.19"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Threading"] }
 windows-core = { workspace = true }
-openh264 = { workspace = true }
 screencap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+ruzstd = "0.8"
+tar = { version = "0.4", default-features = false }
+tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Com_StructuredStorage"] }
@@ -29,7 +34,6 @@ name = "codec-probe"
 path = "src/bin/codec_probe.rs"
 
 [build-dependencies]
-cmake = "0.1"
 cc = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

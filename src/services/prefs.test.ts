@@ -18,9 +18,41 @@ import {
   saveClipboardSyncPref,
   loadAudioPlaybackPref,
   saveAudioPlaybackPref,
+  loadVideoTargetsPref,
+  saveVideoTargetsPref,
+  VIDEO_TARGETS_PREF_KEY,
 } from './prefs';
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe('new connection video targets', () => {
+  it('starts at 60 fps and 30 Mbps and reloads the last selected targets', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+    });
+    expect(loadVideoTargetsPref()).toEqual({ fps: 60, bitrateKbps: 30000 });
+    saveVideoTargetsPref({ fps: 30, bitrateKbps: 14000 });
+    expect(loadVideoTargetsPref()).toEqual({ fps: 30, bitrateKbps: 14000 });
+    saveVideoTargetsPref({ fps: 144, bitrateKbps: 173000 });
+    expect(loadVideoTargetsPref()).toEqual({ fps: 144, bitrateKbps: 173000 });
+  });
+
+  it('defaults an invalid field independently and falls back for damaged storage', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => store.get(key) ?? null });
+    store.set(VIDEO_TARGETS_PREF_KEY, JSON.stringify({ fps: 45, bitrateKbps: 500000 }));
+    expect(loadVideoTargetsPref()).toEqual({ fps: 60, bitrateKbps: 500000 });
+    store.set(
+      VIDEO_TARGETS_PREF_KEY,
+      JSON.stringify({ fps: 90, bitrateKbps: 12500, fixedBitrate: true }),
+    );
+    expect(loadVideoTargetsPref()).toEqual({ fps: 90, bitrateKbps: 30000 });
+    store.set(VIDEO_TARGETS_PREF_KEY, '{');
+    expect(loadVideoTargetsPref()).toEqual({ fps: 60, bitrateKbps: 30000 });
+  });
+});
 
 describe('new connection desktop effects', () => {
   it('defaults to wallpaper on and full-window drag off, and persists independently', () => {

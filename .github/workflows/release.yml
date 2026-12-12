@@ -26,7 +26,7 @@ jobs:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
-      RELEASE_TARGET: ${{ vars.RELEASE_COMMITISH || 'main' }}
+      RELEASE_TARGET: ${{ vars.RELEASE_COMMITISH || github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +45,7 @@ jobs:
             gh repo view "$RELEASE_REPOSITORY" >/dev/null
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装版与免安装版。macOS 14+ Apple Silicon 提供 DMG 安装版与 app.zip 免安装版。macOS 使用本地签名，首次启动与授权步骤见使用文档。仍使用协议 v3 的两端需一起升级到协议 v4。'
+            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装版与免安装版。macOS 14+ Apple Silicon 提供 DMG 安装版与 app.zip 免安装版。macOS 使用本地签名，首次启动与授权步骤见使用文档。主控与被控端请一同升级到本版本。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
   windows:

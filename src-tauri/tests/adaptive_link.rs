@@ -150,6 +150,7 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,

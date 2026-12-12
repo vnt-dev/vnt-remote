@@ -41,6 +41,7 @@ import { useDeviceSort } from '../composables/useDeviceSort';
 import type {
   AppConfig,
   AudioPlaybackDevice,
+  EncoderMode,
   MonitorInfo,
   ServerSessionInfo,
   Transport,
@@ -74,6 +75,10 @@ import {
   saveClipboardSyncPref,
   loadAudioPlaybackPref,
   saveAudioPlaybackPref,
+  loadVideoTargetsPref,
+  saveVideoTargetsPref,
+  TARGET_FPS_OPTIONS,
+  VIDEO_TARGETS_PREF_KEY,
 } from '../services/prefs';
 import { setThemeMode, themeMode, type ThemeMode } from '../services/theme';
 
@@ -187,6 +192,12 @@ const connectErr = ref('');
 const serverErr = ref('');
 const serverBusy = ref(false);
 const protocol = ref('auto');
+const encoderMode = ref<EncoderMode>('auto');
+const encoderModeOptions: { value: EncoderMode; label: string }[] = [
+  { value: 'auto', label: '跟随被控端' },
+  { value: 'hardware', label: '仅硬件' },
+  { value: 'software', label: '仅软件' },
+];
 const colorDepth = ref(loadColorDepthPref());
 watch(colorDepth, saveColorDepthPref);
 const resolutionMode = ref(loadResolutionModePref());
@@ -225,8 +236,10 @@ watch(dragFullWindows, saveDragFullWindowsPref);
 watch(resolutionMode, saveResolutionModePref);
 const transport = ref<Transport>('hybrid');
 const fecEnabled = ref(false);
-const fps = ref(30);
-const bitrateKbps = ref(8000);
+const videoTargets = loadVideoTargetsPref();
+const fps = ref(videoTargets.fps);
+const bitrateKbps = ref(videoTargets.bitrateKbps);
+watch([fps, bitrateKbps], ([fps, bitrateKbps]) => saveVideoTargetsPref({ fps, bitrateKbps }));
 const connecting = ref(false);
 const advOpen = ref(false);
 const hostAdvOpen = ref(false);
@@ -239,6 +252,7 @@ const videoFormats = computed(() =>
     protocol.value,
     hdr.value,
     chromaSampling.value,
+    encoderMode.value,
   ),
 );
 const editingVideoFormats = computed(() =>
@@ -248,6 +262,7 @@ const editingVideoFormats = computed(() =>
     editing.value?.draft.protocol ?? 'auto',
     editing.value?.draft.hdr ?? false,
     editing.value?.draft.chromaSampling ?? '420',
+    editing.value?.draft.encoderMode,
   ),
 );
 function toggleHwDecode() {
@@ -361,8 +376,9 @@ function pasteConnection(event: ClipboardEvent) {
 
 // ---------- 已保存设备 ----------
 function currentDeviceAdvanced(): DeviceAdvanced &
-  Required<Pick<DeviceAdvanced, 'chromaSampling' | 'hdr' | 'mouseMode'>> {
+  Required<Pick<DeviceAdvanced, 'encoderMode' | 'chromaSampling' | 'hdr' | 'mouseMode'>> {
   return {
+    encoderMode: encoderMode.value,
     chromaSampling: chromaSampling.value,
     hdr: hdr.value,
     mouseMode: mouseMode.value,
@@ -406,6 +422,11 @@ function onSharedStorage(event: StorageEvent) {
   if (event.key === 'vnt.mouseMode' || event.key === null) mouseMode.value = loadMouseModePref();
   if (event.key === 'vnt.audioPlaybackDevice' || event.key === null)
     audioPlaybackPreference.value = loadAudioPlaybackPref();
+  if (event.key === VIDEO_TARGETS_PREF_KEY || event.key === null) {
+    const targets = loadVideoTargetsPref();
+    fps.value = targets.fps;
+    bitrateKbps.value = targets.bitrateKbps;
+  }
 }
 watch(
   devices,
@@ -486,8 +507,8 @@ function startAdd() {
       transport: 'hybrid',
       fecEnabled: false,
       protocol: 'auto',
-      fps: 30,
-      bitrateKbps: 8000,
+      fps: fps.value,
+      bitrateKbps: bitrateKbps.value,
       lastUsed: 0,
     },
   };
@@ -499,6 +520,7 @@ function startEdit(d: SavedDevice) {
     isNew: false,
     draft: {
       ...d,
+      encoderMode: d.encoderMode ?? 'auto',
       chromaSampling: d.chromaSampling ?? '420',
       hdr: d.hdr ?? false,
       mouseMode: d.mouseMode ?? 'absolute',
@@ -549,8 +571,7 @@ function applyDevice(d: SavedDevice) {
   transport.value = d.transport;
   fecEnabled.value = d.fecEnabled;
   protocol.value = d.protocol;
-  fps.value = d.fps;
-  bitrateKbps.value = d.bitrateKbps;
+  encoderMode.value = d.encoderMode ?? 'auto';
   const advanced = d;
   chromaSampling.value = advanced.chromaSampling ?? '420';
   hdr.value = advanced.hdr ?? false;
@@ -570,10 +591,12 @@ function applyDevice(d: SavedDevice) {
 }
 function useDevice(d: SavedDevice) {
   applyDevice(d);
+  fps.value = d.fps;
+  bitrateKbps.value = d.bitrateKbps;
   d.lastUsed = Date.now();
   ddOpen.value = false;
 }
-// 有设备时默认选中第一台（等价于在下拉里选中它：地址、密码、预设一并填入）
+// 启动时自动填入首台设备的连接信息，视频目标从主窗口偏好恢复。
 if (devices.value.length) applyDevice(devices.value[0]);
 // 展示用地址：省略端口时补默认端口，明确实际连接目标
 function displayAddr(raw: string): string {
@@ -747,6 +770,7 @@ async function connect() {
     }
     await refreshScreen();
     const label = await api.openControlWindow({
+      encoderMode: encoderMode.value,
       chromaSampling: chromaSampling.value,
       hdr: hdr.value,
       mouseMode: mouseMode.value,
@@ -1248,7 +1272,7 @@ onUnmounted(() => {
                     }}</span>
                   </div>
                   <div class="seg-row">
-                    <span class="slb">视频编码</span>
+                    <span class="slb">编码格式</span>
                     <div class="seg" role="group" aria-label="视频编码协议">
                       <button
                         type="button"
@@ -1284,10 +1308,25 @@ onUnmounted(() => {
                     </div>
                   </div>
                   <div class="seg-row">
+                    <span class="slb">被控端编码</span>
+                    <div class="seg" role="group" aria-label="被控端编码">
+                      <button
+                        v-for="option in encoderModeOptions"
+                        :key="option.value"
+                        type="button"
+                        :class="{ on: encoderMode === option.value }"
+                        :aria-pressed="encoderMode === option.value"
+                        @click="encoderMode = option.value"
+                      >
+                        {{ option.label }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="seg-row">
                     <span class="slb">目标帧率</span>
                     <div class="seg" role="group" aria-label="目标帧率">
                       <button
-                        v-for="f in [30, 60, 90, 144]"
+                        v-for="f in TARGET_FPS_OPTIONS"
                         :key="f"
                         type="button"
                         :class="{ on: fps === f }"
@@ -1299,7 +1338,7 @@ onUnmounted(() => {
                     <span class="codec-cap">fps</span>
                   </div>
                   <div class="seg-row">
-                    <span class="slb">目标码率</span>
+                    <span class="slb">码率上限</span>
                     <BitrateSelect v-model="bitrateKbps" />
                   </div>
                   <div class="seg-row">
@@ -1734,7 +1773,7 @@ onUnmounted(() => {
                     <div class="srow" style="margin-top: 6px">
                       <div class="grow">
                         <div class="st">硬件编码</div>
-                        <div class="sd">使用显卡压缩视频画面</div>
+                        <div class="sd">允许主控会话使用显卡编码画面</div>
                       </div>
                       <button
                         type="button"
@@ -2137,11 +2176,11 @@ onUnmounted(() => {
               </div>
             </div>
             <label class="field">
-              <span class="lb">视频编码</span>
+              <span class="lb">编码格式</span>
               <span class="inp">
                 <AppSelect
                   v-model="editing.draft.protocol"
-                  aria-label="视频编码"
+                  aria-label="视频编码格式"
                   :options="[
                     { value: 'auto', label: '自动协商' },
                     { value: 'h264', label: 'H.264' },
@@ -2150,6 +2189,14 @@ onUnmounted(() => {
                   ]"
                 />
               </span>
+            </label>
+            <label class="field">
+              <span class="lb">被控端编码</span>
+              <AppSelect
+                v-model="editing.draft.encoderMode"
+                aria-label="被控端编码"
+                :options="encoderModeOptions"
+              />
             </label>
             <label class="field"
               ><span class="lb">色度采样</span>
@@ -2195,12 +2242,12 @@ onUnmounted(() => {
               />
             </label>
             <label class="field">
-              <span class="lb">帧率 / 码率</span>
+              <span class="lb">帧率 / 码率上限</span>
               <span class="inp combo">
                 <AppSelect
                   v-model="editing.draft.fps"
                   aria-label="目标帧率"
-                  :options="[30, 60, 90, 144].map((value) => ({ value, label: `${value} fps` }))"
+                  :options="TARGET_FPS_OPTIONS.map((value) => ({ value, label: `${value} fps` }))"
                 />
                 <BitrateSelect v-model="editing.draft.bitrateKbps" />
               </span>

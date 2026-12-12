@@ -41,7 +41,7 @@ pub struct AppConfig {
     pub clipboard: bool,
     /// 系统声音共享；修改后对新会话生效。
     pub audio: bool,
-    /// 被控端硬件编码开关：关闭后仅协商/使用软件编码（OpenH264/Kvazaar/SVT-AV1）。
+    /// 被控端硬件编码开关：关闭后仅协商本机支持的软件编码。
     pub hardware_encode: bool,
     /// 允许主控端操作本机，默认开启；关闭后仅观看且不同步剪贴板。
     /// 修改后对新会话生效。

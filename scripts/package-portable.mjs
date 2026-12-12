@@ -63,7 +63,6 @@ if (process.platform === 'darwin') {
   cpSync(resolve('src-tauri/licenses'), resolve(directory, 'licenses'), { recursive: true });
   for (const [file, label] of [
     ['vendor/vnt-core/LICENSE', 'vnt-core'],
-    ['vendor/kvazaar/LICENSE', 'kvazaar'],
     ['vendor/opus/COPYING', 'opus'],
     ['vendor/gpui/LICENSE-APACHE', 'GPUI'],
   ])

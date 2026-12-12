@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, type EncoderMode } from './api';
 
 export interface CodecSupport {
   h264: boolean;
@@ -55,7 +55,11 @@ export function videoFormatAvailability(
   codec: string,
   hdr: boolean,
   chroma: string,
+  encoderMode: EncoderMode = 'auto',
 ) {
+  if (encoderMode === 'software') {
+    return { chroma444: false, hdr: false, reason: '仅软件编码使用 SDR 4:2:0' };
+  }
   const allowed = hardware && (codec === 'auto' || codec === 'hevc');
   return {
     chroma444: allowed && (hdr ? caps.hevcHdr444 === true : caps.hevc444 === true),

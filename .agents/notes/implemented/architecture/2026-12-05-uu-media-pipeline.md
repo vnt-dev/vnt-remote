@@ -38,13 +38,13 @@ DXGI 优先，WGC/GDI 按能力兜底。GPU 完成裁剪、缩放和 NV12 转换
 
 会话通过可选的 `StatsReport.encoder` 按流代次报告实际编码器名称、硬件状态及回退原因。各代次首次统计到达前以协商能力名作为临时显示。字段兼容契约见 [uulan v4 实施](2026-12-08-uulan-v4-integration.md)。
 
+主控可请求仅硬件或仅软件编码，各后端的同格式回退还须遵守会话约束。[会话编码方式](../feature/2026-12-11-session-encoder-mode.md)
+
 新增阶段延迟分位和有界统计，跨端时间带偏差误差估计。工作区修改前快照及原便携包位于 `.cache/uu-low-latency/baseline-20261205-164335/`，不覆盖上一轮未提交修改。
 
 服务启动在采集源创建前初始化单调时钟。非 Windows 的时钟原点由首次调用确定，若延后到首帧编码才建立，回推采集时刻会饱和为零，违反 FrameTiming 的非零约束。独立进程回归与 CI 调度边界见[吞吐测试隔离](../testing/2026-12-07-keyframe-throughput.md)。
 
-原生依赖按 Cargo 构建目录隔离输出。SVT 的默认输出位于源码目录，会使 Clippy/测试的不同依赖变体并发覆盖同一库；构建脚本显式使用各自 OUT_DIR，避免该竞态。
-
-SVT 与 Kvazaar 均固定使用 Release 配置，不继承 Cargo 的 Debug 配置；NASM 3.02 的 Win64 CodeView 崩溃及构建取舍由[SVT 原生构建修复](../bug-fix/2026-12-07-svt-release-build.md)持有，应用自身继续保留调试信息。
+Windows HEVC 和 AV1 编码只上报通过探测的硬件路径；H.264 软件编码由独立进程处理。[按需下载 x264](2026-12-11-downloadable-x264-worker.md)；SVT-AV1 软件编码和其原生构建依赖已移除，[原因与边界](../simplification/2026-12-12-remove-av1-software-encoder.md)。接收端 H.264、HEVC、AV1 软件解码保持独立。
 
 Windows SDK 的编译器和 shell 工具归属由[构建工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)约束，防止 MSYS2 的 GNU `link.exe` 遮蔽 MSVC 链接器。
 

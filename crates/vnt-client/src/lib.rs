@@ -28,6 +28,8 @@ use crate::bridge::{BridgeHandle, BridgeMsg};
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
     #[serde(default)]
+    pub encoder_mode: pb::EncoderMode,
+    #[serde(default)]
     pub chroma_sampling: String,
     #[serde(default)]
     pub hdr: bool,
@@ -555,6 +557,7 @@ pub async fn connect_with(
         .collect();
     channel
         .send(&ControlMessage::Hello(pb::Hello {
+            encoder_mode: params.encoder_mode as i32,
             mouse_mode: i32::from(params.mouse_mode == "relative"),
             system: vnt_proto::system::local() as i32,
             color_depth: params.color_depth,
@@ -629,6 +632,7 @@ pub async fn connect_with(
     }
     let codec = vnt_proto::Codec::from_proto(welcome.codec()).ok_or("未知编码")?;
     validate_welcome(&welcome, &params.codecs, transport)?;
+    validate_encoder_mode(params.encoder_mode, &welcome)?;
     if !params.accepts_format(welcome.video_format)
         || welcome
             .screens
@@ -1445,6 +1449,25 @@ pub fn validate_fec(
     Ok(())
 }
 
+fn validate_encoder_mode(requested: pb::EncoderMode, welcome: &pb::Welcome) -> Result<(), String> {
+    if requested == pb::EncoderMode::Auto {
+        return Ok(());
+    }
+    if welcome.encoder_mode != requested as i32 {
+        return Err("被控端未确认编码方式，请升级被控端或选择「跟随被控端」".into());
+    }
+    let hardware = requested == pb::EncoderMode::Hardware;
+    if welcome.hardware != hardware
+        || welcome
+            .screens
+            .iter()
+            .any(|screen| screen.available && screen.hardware != hardware)
+    {
+        return Err("被控端选择的编码方式与请求不一致".into());
+    }
+    Ok(())
+}
+
 pub fn validate_welcome(
     welcome: &pb::Welcome,
     codecs: &[String],
@@ -1525,6 +1548,37 @@ mod video_parameter_tests {
             "fecEnabled":false,"chromaSampling":"420","hdr":false,"hevcHdr":true,"hevc444":true,"hevcHdr444":true
         })).unwrap()
     }
+
+    #[test]
+    fn explicit_encoder_mode_requires_confirmation_and_matching_encoder_metadata() {
+        use pb::EncoderMode::{Auto, Hardware, Software};
+
+        assert_eq!(params().encoder_mode, Auto);
+        let mut json = serde_json::to_value(params()).unwrap();
+        json["encoderMode"] = "software".into();
+        assert_eq!(
+            serde_json::from_value::<ConnectParams>(json.clone())
+                .unwrap()
+                .encoder_mode,
+            Software
+        );
+        json["encoderMode"] = "unknown".into();
+        assert!(serde_json::from_value::<ConnectParams>(json).is_err());
+
+        let mut welcome = pb::Welcome::default();
+        assert!(validate_encoder_mode(Auto, &welcome).is_ok());
+        assert!(validate_encoder_mode(Software, &welcome).is_err());
+        welcome.encoder_mode = Software as i32;
+        assert!(validate_encoder_mode(Software, &welcome).is_ok());
+        welcome.encoder_mode = Hardware as i32;
+        assert!(validate_encoder_mode(Hardware, &welcome).is_err());
+        welcome.hardware = true;
+        welcome.screens.push(pb::ScreenInfo::default());
+        assert!(validate_encoder_mode(Hardware, &welcome).is_ok());
+        welcome.screens[0].available = true;
+        assert!(validate_encoder_mode(Hardware, &welcome).is_err());
+    }
+
     #[test]
     fn independent_preferences_accept_only_requested_and_verified_formats() {
         let mut p = params();

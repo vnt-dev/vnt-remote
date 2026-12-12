@@ -524,6 +524,7 @@ mod tests {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,
@@ -751,8 +752,10 @@ mod tests {
             assert_eq!(hello.bitrate_kbps, 8000);
             assert_eq!(hello.codecs, vec![i32::from(pb::Codec::H264)]);
             assert_eq!(hello.hardware_codecs, vec![i32::from(pb::Codec::H264)]);
+            assert_eq!(hello.encoder_mode(), pb::EncoderMode::Software);
             channel
                 .send(&ControlMessage::Welcome(pb::Welcome {
+                    encoder_mode: pb::EncoderMode::Software as i32,
                     video_format_reason: String::new(),
                     video_format: 0,
                     system: vnt_proto::system::local() as i32,
@@ -818,6 +821,7 @@ mod tests {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: pb::EncoderMode::Software,
                 hardware_codecs: vec!["h264".into(), "av1".into(), "invalid".into()],
                 color_depth: 24,
                 show_wallpaper: true,

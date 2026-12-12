@@ -122,7 +122,15 @@ enum OperatingSystem {
   OPERATING_SYSTEM_OTHER = 6;
 }
 
+enum EncoderMode {
+  ENCODER_MODE_AUTO = 0;
+  ENCODER_MODE_HARDWARE = 1;
+  ENCODER_MODE_SOFTWARE = 2;
+}
+
 message Hello {
+  reserved 25;
+  EncoderMode encoder_mode = 24; // Host encoder constraint for this session
   bool hevc_hdr444 = 23; // Verified hardware 10-bit 4:4:4 decode and GPU import
   ChromaSampling chroma_sampling = 20;
   bool hdr = 21; // User preference, independent from chroma and quality mode
@@ -173,6 +181,8 @@ enum HostEdition {
 
 // S→C 握手成功
 message Welcome {
+  reserved 26;
+  EncoderMode encoder_mode = 25; // Echo the accepted constraint
   string video_format_reason = 24;
   VideoFormat video_format = 23;
   OperatingSystem system = 22;
