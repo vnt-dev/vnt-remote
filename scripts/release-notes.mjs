@@ -2,7 +2,17 @@ import { execFileSync } from 'node:child_process';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
-export function appendDownloadTable(release, androidRelease) {
+export function appendDownloadTable(
+  release,
+  androidRelease,
+  { repository, tag, androidRepository },
+) {
+  if (!repository || !tag || !androidRepository) {
+    throw new Error('Release repositories and tag are required');
+  }
+  // Draft asset URLs may still contain a temporary untagged-* path.
+  const downloadUrl = (assetRepository, assetName) =>
+    `https://github.com/${assetRepository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
   const platforms = [
     ['Windows', 'x64', '安装版', /-windows-x64-setup\.exe$/i],
     ['Windows', 'x64', '免安装版', /-windows-x64-portable\.zip$/i],
@@ -14,14 +24,18 @@ export function appendDownloadTable(release, androidRelease) {
     const matches = release.assets.filter((asset) => pattern.test(asset.name));
     if (optional && matches.length === 0) continue;
     if (matches.length !== 1) throw new Error(`Expected one ${system} ${edition} asset`);
-    rows.push(`| ${system} | ${arch} | ${edition} | [下载](${matches[0].url}) |`);
+    rows.push(
+      `| ${system} | ${arch} | ${edition} | [下载](${downloadUrl(repository, matches[0].name)}) |`,
+    );
   }
   if (androidRelease && !androidRelease.draft && androidRelease.published_at) {
     for (const asset of androidRelease.assets) {
       const match = /^VNTRemote-(arm64-v8a|x86_64)-release\.apk$/i.exec(asset.name);
       if (!match) continue;
       const arch = match[1].toLowerCase();
-      rows.push(`| Android 7.0+ | ${arch} | APK | [下载](${asset.browser_download_url}) |`);
+      rows.push(
+        `| Android 7.0+ | ${arch} | APK | [下载](${downloadUrl(androidRepository, asset.name)}) |`,
+      );
     }
   }
   const table = [
@@ -71,7 +85,7 @@ function main() {
   );
   const androidRepository = process.env.ANDROID_RELEASE_REPOSITORY || 'vnt-dev/vnt-remote-app';
   const androidRelease = findAndroidRelease(androidRepository, tag);
-  const body = appendDownloadTable(release, androidRelease);
+  const body = appendDownloadTable(release, androidRelease, { repository, tag, androidRepository });
   if (body === (release.body ?? '')) return;
   // Send only body: preserve the title and all other release metadata.
   execFileSync(

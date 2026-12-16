@@ -11,17 +11,17 @@
 - Secret `TAURI_SIGNING_PRIVATE_KEY`：私钥文件的完整内容。
 - Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：密码文件内容。
 - 可选 Variable `RELEASE_REPOSITORY`：发布目标，默认 `vnt-dev/vnt-remote`。工作流会同步生成对应更新地址。
-- 可选 Variable `ANDROID_RELEASE_REPOSITORY`：安卓发布仓库，默认 `vnt-dev/vnt-remote-app`。生成下载表格时查询与桌面端完全相同的版本标签（例如 `v0.1.0`），仅在该 Release 已发布且包含 `arm64-v8a` 或 `x86_64` 的 Release APK 附件时加入安卓下载链接（不列出通用 APK）；找不到对应 Release、仍为草稿或没有 APK 时跳过安卓。查询遇到其他错误时会报错，便于发现权限或网络问题。
+- 可选 Variable `ANDROID_RELEASE_REPOSITORY`：安卓发布仓库，默认 `vnt-dev/vnt-remote-app`。生成下载表格时查询与桌面端完全相同的版本标签（例如 `v0.1.0`），仅在该 Release 已发布且包含 `arm64-v8a` 或 `x86_64` 的 Release APK 附件时加入安卓下载链接（不列出通用 APK）；找不到对应 Release、仍为草稿或没有 APK 时跳过安卓。查询遇到其他错误时会报错，便于发现权限或网络问题。表格按照仓库、标签与附件名生成下载地址，不使用草稿附件返回的临时链接。
 - 如果从私有源码仓库向公开仓库发布，还需 Secret `RELEASE_TOKEN`，授予目标仓库 Contents 读写权限。在公开仓库自身发布可使用自带 `GITHUB_TOKEN`。
-- 跨仓库发布时，目标仓库需已有 `main` 分支；其他分支可用 Variable `RELEASE_COMMITISH` 指定。安装包仍从源码仓库指定版本标签构建。
+- 跨仓库发布时，安装包从源码仓库的版本标签构建。发布仓库可以在发布时创建同名标签。目标分支默认使用源码仓库的默认分支名，若两边分支名不同，请将 `RELEASE_COMMITISH` 设为发布仓库中已有的分支或提交。
 
 私钥和密码不要提交到 Git。请备份并保留同一套密钥；更换公钥后，旧安装程序不能验证新密钥签名的更新。这些是更新包签名密钥，不是 Windows Authenticode 证书。
 
 ## 发布
 
 1. 将根目录 `package.json`、`Cargo.toml` 的 workspace 版本与 `src-tauri/tauri.conf.json` 版本改成同一个值；同步 npm/Cargo 锁文件中本项目的版本。
-2. 提交后创建并推送相同版本标签，首版为 `v0.1.0`。手动运行 Release 时也必须填写已存在的版本标签。
-3. 工作流验证版本一致并创建 **Draft Release**。Windows 作业上传交互式 Inno 安装包、静默 Inno 更新包、更新包 `.sig`、通用 Windows x64 `latest.json` 和免安装 ZIP。macOS 作业上传 DMG 和免安装 ZIP。
+2. 提交后创建并推送相同版本标签，首版为 `v0.1.0`。手动运行 Release 时填写源码仓库中已有的版本标签。直接在源码仓库发布时，创建草稿前会用 `--verify-tag` 检查远端标签是否存在。
+3. 工作流验证版本一致并创建 **Draft Release**。包含 SemVer 预发布标记的标签同时使用 prerelease 和 `latest=false`，不取代稳定更新源。Windows 作业上传交互式 Inno 安装包、静默 Inno 更新包、更新包 `.sig`、通用 Windows x64 `latest.json` 和免安装 ZIP。macOS 作业上传 DMG 和免安装 ZIP。
 4. 两个平台上传成功后，工作流自动在现有 Release notes 末尾追加系统版本、架构、安装类型与实际附件下载链接的表格，并在安卓同标签 Release 已发布时加入其 APK 下载链接。重跑时更新已有下载表格，可以补入稍后发布的安卓附件。上传和更新说明均保留已有 Release title 及表格之外的说明。
 5. 检查产物后在 GitHub 发布该草稿。稳定版发布后，已安装客户端即可从设置页检查更新。预发布版本不作为 latest 稳定更新源。
 

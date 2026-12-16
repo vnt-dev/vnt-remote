@@ -4,19 +4,20 @@ import { appendDownloadTable, findAndroidRelease } from './release-notes.mjs';
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
 
+const source = {
+  repository: 'vnt-dev/vnt-remote',
+  tag: 'v0.1.0',
+  androidRepository: 'vnt-dev/vnt-remote-app',
+};
+const desktopBase = 'https://github.com/vnt-dev/vnt-remote/releases/download/v0.1.0/';
+const androidBase = 'https://github.com/vnt-dev/vnt-remote-app/releases/download/v0.1.0/';
 const desktop = {
   body: '版本说明',
   assets: [
-    {
-      name: 'vnt-remote-0.1.0-windows-x64-setup.exe',
-      url: 'https://example.com/setup.exe',
-    },
-    {
-      name: 'vnt-remote-0.1.0-windows-x64-update.exe',
-      url: 'https://example.com/update.exe',
-    },
-    { name: 'VNT-windows-x64-portable.zip', url: 'https://example.com/portable.zip' },
-    { name: 'VNT-macos-arm64-portable.app.zip', url: 'https://example.com/macos.zip' },
+    { name: 'vnt-remote-0.1.0-windows-x64-setup.exe' },
+    { name: 'vnt-remote-0.1.0-windows-x64-update.exe' },
+    { name: 'VNT-windows-x64-portable.zip' },
+    { name: 'VNT-macos-arm64-portable.app.zip' },
   ],
 };
 const android = {
@@ -24,33 +25,30 @@ const android = {
   published_at: '2026-11-01T00:00:00Z',
   assets: ['arm64-v8a', 'x86_64'].map((arch) => ({
     name: `VNTRemote-${arch}-release.apk`,
-    browser_download_url: `https://example.com/${arch}.apk`,
   })),
 };
 
 describe('release download table', () => {
   it('includes published APKs and ignores other Android assets', () => {
-    const body = appendDownloadTable(desktop, {
-      ...android,
-      assets: [
-        ...android.assets,
-        {
-          name: 'VNTRemote-universal-release.apk',
-          browser_download_url: 'https://example.com/universal.apk',
-        },
-        {
-          name: 'VNTRemote-arm64-v8a-debug.apk',
-          browser_download_url: 'https://example.com/debug.apk',
-        },
-        { name: 'SHA256SUMS' },
-      ],
-    });
+    const body = appendDownloadTable(
+      desktop,
+      {
+        ...android,
+        assets: [
+          ...android.assets,
+          { name: 'VNTRemote-universal-release.apk' },
+          { name: 'VNTRemote-arm64-v8a-debug.apk' },
+          { name: 'SHA256SUMS' },
+        ],
+      },
+      source,
+    );
     expect(body).toContain('| Windows | x64 | 安装版 |');
-    expect(body).toContain('https://example.com/setup.exe');
-    expect(body).not.toContain('https://example.com/update.exe');
+    expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-windows-x64-setup.exe');
+    expect(body).not.toContain('windows-x64-update.exe');
     expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) |');
-    for (const asset of android.assets) expect(body).toContain(asset.browser_download_url);
-    expect(body).not.toContain('universal.apk');
+    for (const asset of android.assets) expect(body).toContain(androidBase + asset.name);
+    expect(body).not.toContain('universal-release.apk');
     expect(body).not.toContain('debug.apk');
     expect(body).not.toContain('SHA256SUMS');
   });
@@ -61,39 +59,57 @@ describe('release download table', () => {
     { ...android, published_at: null },
     { ...android, assets: [] },
   ])('keeps desktop links without a published Android APK: %j', (release) => {
-    const body = appendDownloadTable(desktop, release);
-    expect(body).toContain('https://example.com/setup.exe');
+    const body = appendDownloadTable(desktop, release, source);
+    expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-windows-x64-setup.exe');
     expect(body).not.toContain('| Android');
   });
 
   it('updates an existing table and preserves surrounding notes on reruns', () => {
-    const initial = appendDownloadTable(desktop) + '\n## 使用说明\n保留后续说明\n';
-    const body = appendDownloadTable({ ...desktop, body: initial }, android);
+    const initial = appendDownloadTable(desktop, null, source) + '\n## 使用说明\n保留后续说明\n';
+    const body = appendDownloadTable({ ...desktop, body: initial }, android, source);
     expect(body.match(/## 系统版本与下载/g)).toHaveLength(1);
-    expect(body).toContain(android.assets[0].browser_download_url);
+    expect(body).toContain(androidBase + 'VNTRemote-arm64-v8a-release.apk');
     expect(body).toContain('版本说明\n\n');
     expect(body).toContain('\n## 使用说明\n保留后续说明\n');
-    expect(appendDownloadTable({ ...desktop, body }, android)).toBe(body);
+    expect(appendDownloadTable({ ...desktop, body }, android, source)).toBe(body);
   });
 
   it('adds a macOS DMG ahead of the portable ZIP when available', () => {
     const release = {
       ...desktop,
-      body: appendDownloadTable(desktop),
-      assets: [
-        ...desktop.assets,
-        { name: 'vnt-remote-0.1.0-macos-arm64.dmg', url: 'https://example.com/macos.dmg' },
-      ],
+      body: appendDownloadTable(desktop, null, source),
+      assets: [...desktop.assets, { name: 'vnt-remote-0.1.0-macos-arm64.dmg' }],
     };
-    const body = appendDownloadTable(release);
+    const body = appendDownloadTable(release, null, source);
     expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) | DMG 安装版 |');
-    expect(body.indexOf('https://example.com/macos.dmg')).toBeLessThan(
-      body.indexOf('https://example.com/macos.zip'),
+    expect(body.indexOf(desktopBase + 'vnt-remote-0.1.0-macos-arm64.dmg')).toBeLessThan(
+      body.indexOf(desktopBase + 'VNT-macos-arm64-portable.app.zip'),
     );
   });
 
+  it('uses the configured release tag even when the draft exposes temporary asset URLs', () => {
+    const target = { ...source, repository: 'example/desktop', tag: 'v0.1.0-beta.1+build' };
+    const draft = {
+      ...desktop,
+      assets: desktop.assets.map(({ name }) => ({
+        name,
+        url: `https://github.com/example/desktop/releases/download/untagged-abcdef/${name}`,
+      })),
+    };
+    const body = appendDownloadTable(draft, android, target);
+    expect(body).not.toContain('untagged-');
+    expect(body).toContain(
+      'https://github.com/example/desktop/releases/download/v0.1.0-beta.1%2Bbuild/vnt-remote-0.1.0-windows-x64-setup.exe',
+    );
+    expect(body).toContain(
+      'https://github.com/vnt-dev/vnt-remote-app/releases/download/v0.1.0-beta.1%2Bbuild/VNTRemote-arm64-v8a-release.apk',
+    );
+    const stale = body.replaceAll('v0.1.0-beta.1%2Bbuild', 'untagged-abcdef');
+    expect(appendDownloadTable({ ...draft, body: stale }, android, target)).toBe(body);
+  });
+
   it('still rejects missing desktop artifacts', () => {
-    expect(() => appendDownloadTable({ ...desktop, assets: [] }, android)).toThrow(
+    expect(() => appendDownloadTable({ ...desktop, assets: [] }, android, source)).toThrow(
       'Expected one Windows 安装版 asset',
     );
   });

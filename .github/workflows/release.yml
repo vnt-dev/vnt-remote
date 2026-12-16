@@ -28,10 +28,10 @@ jobs:
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
       RELEASE_TARGET: ${{ vars.RELEASE_COMMITISH || github.event.repository.default_branch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Validate release version
@@ -44,7 +44,9 @@ jobs:
           if ! gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
             gh repo view "$RELEASE_REPOSITORY" >/dev/null
             options=()
-            if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
+            # A separate distribution repository can create its own tag on RELEASE_TARGET.
+            if [[ "${RELEASE_REPOSITORY,,}" == "${GITHUB_REPOSITORY,,}" ]]; then options+=(--verify-tag); fi
+            if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then options+=(--prerelease --latest=false); fi
             gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装版与免安装版。macOS 14+ Apple Silicon 提供 DMG 安装版与 app.zip 免安装版。macOS 使用本地签名，首次启动与授权步骤见使用文档。主控与被控端请一同升级到本版本。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
@@ -58,21 +60,19 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64
           install: make nasm pkgconf diffutils
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Locate MSYS2 build tools
@@ -139,17 +139,17 @@ jobs:
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: test "$(uname -m)" = arm64
       - run: brew install nasm pkg-config
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python3 scripts/build-video-deps.py
@@ -173,10 +173,10 @@ jobs:
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
       ANDROID_RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY || 'vnt-dev/vnt-remote-app' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Append release download table

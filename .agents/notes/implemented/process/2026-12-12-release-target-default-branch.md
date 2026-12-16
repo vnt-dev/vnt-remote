@@ -8,7 +8,7 @@ Release 工作流创建新版本时把 `main` 作为默认 `target_commitish`，
 
 ## Decision
 
-Release 工作流优先采用显式 `RELEASE_COMMITISH` 仓库变量，否则从 `github.event.repository.default_branch` 读取当前仓库默认分支。标签已存在时，构建和资产仍以标签指向的源码为准；该值只作为新建 Release 的目标分支元数据。这样同一流程可在默认分支为 `master` 或 `main` 的发布仓库运行，无须为分支重命名修改 YAML。
+Release 工作流优先采用显式 `RELEASE_COMMITISH` 仓库变量，否则从 `github.event.repository.default_branch` 读取当前仓库默认分支。标签已存在时，构建和资产仍以标签指向的源码为准；该值只作为新建 Release 的目标分支元数据。这样同一流程可在默认分支为 `master` 或 `main` 的发布仓库运行，无须为分支重命名修改 YAML。[发布工作流与下载链接加固](2026-12-13-release-workflow-hardening.md)补充同仓库强制验证既有标签及预发布更新渠道标记，不改变此分支目标规则。
 
 ## Alternatives considered
 

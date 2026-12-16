@@ -4,21 +4,19 @@ jobs:
   checks:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64
           install: make nasm pkgconf diffutils
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Locate MSYS2 build tools
@@ -68,8 +66,8 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -78,7 +76,7 @@ jobs:
           components: rustfmt, clippy
       - run: test "$(uname -m)" = arm64
       - run: brew install nasm pkg-config
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python3 scripts/build-video-deps.py
@@ -95,7 +93,7 @@ jobs:
       - run: cargo test --workspace --exclude vnt-remote --locked
       - run: cargo test -p vnt-remote --lib --locked
       - run: npm run build:portable
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: macos-arm64-portable
           path: |

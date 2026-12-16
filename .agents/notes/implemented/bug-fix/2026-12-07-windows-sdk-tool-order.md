@@ -12,6 +12,7 @@ Windows 原生 SDK 使用当前 `cl.exe` 所在目录优先、MSYS2 `usr/bin` �
 
 ## 既有笔记审计
 
+- [发布工作流与下载链接加固](../process/2026-12-13-release-workflow-hardening.md)记录 Windows 工作流切换到 UCRT64 的原因，编译器和链接器仍由本篇的路径顺序决定。
 - [Windows 媒体链路](../../implemented/architecture/2026-12-05-uu-media-pipeline.md)部分重叠：它持有原生依赖、按 OUT_DIR 隔离和运行库打包约束；本篇补充同名构建工具的搜索顺序，保留并互链。
 - [Metal 原生后端](../../proposed/architecture/2026-12-05-native-metal-cleanup.md)部分重叠：它持有 Ninja 可执行文件发现规则；该规则继续适用，本篇只约束 Windows 编译器与 MSYS2 的优先级，保留并互链。
 - 其余 implemented 与 proposed 笔记涉及媒体、输入和网络运行时，没有同一工具顺序决定；当前没有 rejected 或 archived 目录下的相关记录。
