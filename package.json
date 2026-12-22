@@ -1,11 +1,13 @@
 {
   "name": "vnt-remote",
   "private": true,
-  "version": "0.2.0-beta.6",
+  "version": "0.2.0-beta.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:macos": "node scripts/dev-macos.mjs",
+    "agent": "node scripts/vnt-agent.mjs",
+    "test:agent": "node --test .agents/skills/vnt-remote-control/scripts/vnt-agent.test.mjs",
     "start:macos": "open target/debug/bundle/macos/vnt-remote.app",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",

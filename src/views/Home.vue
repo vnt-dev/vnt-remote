@@ -106,6 +106,34 @@ const portLocked = computed(
 const autoStart = ref(false);
 const serviceError = ref('');
 const configSaveError = ref('');
+const agentSkillInstalled = ref(false);
+const agentSkillDirectory = ref('');
+const agentSkillBusy = ref(false);
+const agentSkillError = ref('');
+async function refreshAgentSkill() {
+  try {
+    const status = await api.agentSkillStatus();
+    agentSkillInstalled.value = status.installed;
+    agentSkillDirectory.value = status.directory;
+    agentSkillError.value = '';
+  } catch (error) {
+    agentSkillError.value = String(error);
+  }
+}
+async function toggleAgentSkill() {
+  if (agentSkillBusy.value) return;
+  agentSkillBusy.value = true;
+  agentSkillError.value = '';
+  try {
+    const status = await api.setAgentSkillInstalled(!agentSkillInstalled.value);
+    agentSkillInstalled.value = status.installed;
+    agentSkillDirectory.value = status.directory;
+  } catch (error) {
+    agentSkillError.value = String(error);
+  } finally {
+    agentSkillBusy.value = false;
+  }
+}
 const persistConfig = createHostConfigSaver(cfg, {
   getConfig: api.getConfig,
   setConfig: api.setConfig,
@@ -852,6 +880,7 @@ onMounted(async () => {
   } catch (error) {
     serviceError.value = String(error);
   }
+  await refreshAgentSkill();
   window.addEventListener('focus', onAudioDevicesFocus);
   // Subscribe before loading snapshots or probing codecs, which may be slow.
   // Changes arriving during a snapshot are replayed on top of its result.
@@ -2048,6 +2077,41 @@ onUnmounted(() => {
                         @refresh="refreshMonitors"
                       />
                     </div>
+                  </div>
+                </div>
+              </section>
+              <section class="card">
+                <div class="card-pad">
+                  <div class="card-head" style="padding-bottom: 6px">
+                    <div class="tile t-brand">
+                      <svg class="ic"><use href="#i-logo" /></svg>
+                    </div>
+                    <h2>AI Agent</h2>
+                  </div>
+                  <div class="srow">
+                    <div class="grow">
+                      <div class="st">安装 VNT Remote Agent Skill</div>
+                      <div class="sd">
+                        安装后 Codex 可发现 VNT 设备、查看连接质量，并在明确授权后进行远程操作。
+                        关闭时只移除该 Skill 管理的文件，不删除目录中的其他内容。
+                        <span v-if="agentSkillDirectory" class="num">{{
+                          agentSkillDirectory
+                        }}</span>
+                      </div>
+                      <p v-if="agentSkillError" class="error-text" role="alert">
+                        {{ agentSkillError }}
+                      </p>
+                    </div>
+                    <button
+                      class="sw"
+                      type="button"
+                      role="switch"
+                      :class="{ on: agentSkillInstalled }"
+                      :aria-checked="agentSkillInstalled"
+                      aria-label="安装 VNT Remote Agent Skill"
+                      :disabled="agentSkillBusy"
+                      @click="toggleAgentSkill"
+                    ></button>
                   </div>
                 </div>
               </section>

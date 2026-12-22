@@ -1077,7 +1077,7 @@ pub async fn connect_with(
                             lost_frames = stats.lost_frames.wrapping_sub(previous_reassembly.lost_frames),
                             timed_out_frames = stats.timed_out_frames.wrapping_sub(previous_reassembly.timed_out_frames),
                             late_fragments = stats.late_frags.wrapping_sub(previous_reassembly.late_frags),
-                            "UDP 接收诊断（5 秒窗口）");
+                            "UDP 全局重组诊断（5 秒窗口）");
                         for (route, recovery) in receiver.recovery_diagnostics() {
                             tracing::info!(session_id = sid, stream_id = route.stream, generation = route.generation,
                                 nack_requests = recovery.nack_requests, recovered_frames = recovery.recovered_frames,

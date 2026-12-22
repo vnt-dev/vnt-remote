@@ -268,7 +268,16 @@ impl VideoEncoder for NativeEncoder {
                     self.params = *params;
                     return Ok(ReconfigureResult::Applied);
                 }
-                1 => {} // Backend explicitly requires a replacement.
+                1 => log::warn!(
+                    "Encoder requires bitrate reconfiguration rebuild: {}x{} {}fps, bitrate {}→{} kbps, peak {}→{} kbps",
+                    params.width,
+                    params.height,
+                    params.fps,
+                    self.params.bitrate_kbps,
+                    params.bitrate_kbps,
+                    self.params.peak_bitrate_kbps,
+                    params.peak_bitrate_kbps
+                ),
                 _ => return Err(error()),
             }
         }
@@ -634,6 +643,16 @@ impl VideoEncoder for WindowsEncoder {
             .map_or_else(RuntimeCapabilities::default, |a| {
                 a.encoder.runtime_capabilities()
             })
+    }
+    fn input_queue_depth(&self) -> Option<u32> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.encoder.input_queue_depth())
+    }
+    fn dropped_input_frames(&self) -> Option<u64> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.encoder.dropped_input_frames())
     }
     fn configure(&mut self, params: &EncodeParams) -> Result<(), EncodeError> {
         self.reconfigure(params, self.quality).map(|_| ())

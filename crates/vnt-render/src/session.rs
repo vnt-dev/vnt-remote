@@ -94,6 +94,8 @@ pub struct Stats {
     pub bitrate_kbps: u32,
     pub frames: u64,
     pub displayed: u64,
+    pub last_decoded_at_us: Option<u64>,
+    pub last_submitted_at_us: Option<u64>,
     pub dropped_decoded: u64,
     pub queue_size: usize,
     pub lag_ms: u32,
@@ -232,6 +234,7 @@ impl Stream {
                         s.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
                         for frame in frames {
                             sequence += 1; s.frames += 1;
+                            s.last_decoded_at_us = Some(vnt_proto::transport::now_us());
                             let (_,received,trace,decode_started_us)=arrivals.iter().position(|(pts,..)|*pts as i64==frame.info.pts)
                                 .and_then(|index|arrivals.remove(index)).unwrap_or((packet.pts,packet.received,Default::default(),0));
                             let trace=crate::telemetry::DecodedTrace{frame:trace,decode_started_us,decoded_us:vnt_proto::transport::now_us()};
@@ -282,6 +285,17 @@ pub struct WindowFrame {
     pub input_geometry_matches: bool,
 }
 
+pub struct FramePreview {
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub stamp: [u64; 5],
+    pub received_age_ms: u64,
+    pub held: bool,
+    pub rgba8: Vec<u8>,
+}
+
 impl WindowFrame {
     pub fn size(&self) -> (u32, u32) {
         (self.frame.info.width, self.frame.info.height)
@@ -307,6 +321,7 @@ impl WindowFrame {
             let submitted_us = vnt_proto::transport::now_us();
             let mut stats = self.stats.lock().unwrap();
             stats.displayed += 1;
+            stats.last_submitted_at_us = Some(submitted_us);
             stats.lag_ms = self.received.elapsed().as_millis() as u32;
             stats.pending_ms = acquired
                 .saturating_duration_since(self.decoded)
@@ -398,6 +413,57 @@ impl Session {
                 },
             ],
         })
+    }
+    pub fn preview_rgba8(
+        &self,
+        id: u32,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Option<FramePreview>> {
+        anyhow::ensure!(
+            max_width > 0 && max_height > 0,
+            "Frame preview bounds must be non-zero"
+        );
+        anyhow::ensure!(
+            u64::from(max_width) * u64::from(max_height) <= 1920 * 1080,
+            "Frame preview exceeds the pixel limit"
+        );
+        let Some(frame) = self.window_frame(id) else {
+            return Ok(None);
+        };
+        let (source_width, source_height) = frame.size();
+        anyhow::ensure!(
+            source_width > 0 && source_height > 0,
+            "Decoded frame has invalid dimensions"
+        );
+        let scale = (f64::from(max_width) / f64::from(source_width))
+            .min(f64::from(max_height) / f64::from(source_height))
+            .min(1.0);
+        let width = (f64::from(source_width) * scale).floor().max(1.0) as u32;
+        let height = (f64::from(source_height) * scale).floor().max(1.0) as u32;
+        let viewport = Viewport {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            window_width: width,
+            window_height: height,
+            visible: true,
+        };
+        let rgba8 = self
+            .devices
+            .current()
+            .readback_rgba8(&frame.frame, viewport, &frame.cursor)?;
+        Ok(Some(FramePreview {
+            width,
+            height,
+            source_width,
+            source_height,
+            stamp: frame.stamp,
+            received_age_ms: frame.received.elapsed().as_millis() as u64,
+            held: frame.is_held(),
+            rgba8,
+        }))
     }
     pub fn new(
         gpu: Arc<Gpu>,
@@ -721,6 +787,10 @@ mod tests {
         session.packet(1, 1, true, 1, data.clone());
         until(|| session.window_frame(1).is_some());
         let before = session.window_frame(1).unwrap();
+        let preview = session.preview_rgba8(1, 64, 64).unwrap().unwrap();
+        assert_eq!((preview.width, preview.height), (64, 42));
+        assert_eq!(preview.rgba8.len(), 64 * 42 * 4);
+        assert!(!preview.held);
 
         session.text(config(2));
         let held = session

@@ -155,6 +155,12 @@ pub trait VideoEncoder: Send {
     fn runtime_capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities::default()
     }
+    fn input_queue_depth(&self) -> Option<u32> {
+        None
+    }
+    fn dropped_input_frames(&self) -> Option<u64> {
+        None
+    }
     fn reconfigure(
         &mut self,
         params: &EncodeParams,

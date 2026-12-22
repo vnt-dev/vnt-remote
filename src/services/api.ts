@@ -106,6 +106,11 @@ export interface ServerStatus {
   sessions: ServerSessionInfo[];
 }
 
+export interface AgentSkillStatus {
+  installed: boolean;
+  directory: string;
+}
+
 export interface ServerSessionInfo {
   audioEnabled: boolean;
   transport: Transport;
@@ -200,6 +205,9 @@ export const api = {
     invoke<void>('request_platform_permission', { permission, settings }),
   pickScreenRegion: () => invoke<ScreenRegion | null>('pick_screen_region'),
   appEdition: () => invoke<'installed' | 'portable'>('app_edition'),
+  agentSkillStatus: () => invoke<AgentSkillStatus>('agent_skill_status'),
+  setAgentSkillInstalled: (enabled: boolean) =>
+    invoke<AgentSkillStatus>('set_agent_skill_installed', { enabled }),
   computerName: () => invoke<string>('computer_name'),
   desktopUpdateHandoff: (preparing: boolean) =>
     invoke<void>('desktop_update_handoff', { preparing }),

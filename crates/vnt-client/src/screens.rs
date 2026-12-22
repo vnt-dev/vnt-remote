@@ -5,14 +5,23 @@ pub type State = Arc<Mutex<pb::ScreensState>>;
 
 pub fn stats(stream_id: u32, generation: u32, stats: &pb::StatsReport) -> serde_json::Value {
     let encoder = stats.encoder.as_ref().map(|e| {
-        serde_json::json!({"name": e.name, "hardware": e.hardware, "fallbackReason": e.fallback_reason})
+        serde_json::json!({"name": e.name, "hardware": e.hardware, "fallbackReason": e.fallback_reason,
+            "gpuTransform":e.gpu_transform,"inputQueueDepth":e.input_queue_depth,"inputDrops":e.input_drops})
     });
     serde_json::json!({"type":"screenStats","streamId":stream_id,"generation":generation,
         "serverFps":stats.fps,"serverBitrateKbps":stats.bitrate_kbps,
         "captureMs":stats.capture_ms,"encodeMs":stats.encode_ms,
         "targetFps":stats.target_fps,"targetBitrateKbps":stats.target_bitrate_kbps,
         "appliedFps":stats.applied_fps,"appliedBitrateKbps":stats.applied_bitrate_kbps,
-        "lossPermille":stats.loss_permille,"encoder":encoder})
+        "lossPermille":stats.loss_permille,"encoder":encoder,
+        "transportBudgetKbps":(stats.transport_budget_kbps > 0).then_some(stats.transport_budget_kbps),
+        "transportBudgetAgeMs":stats.transport_budget_age_ms,
+        "clientReceivedAtUs":vnt_proto::transport::now_us(),
+        "rateControlReason":stats.rate_control_reason,
+        "feedbackReceivedFrames":stats.feedback_received_frames,
+        "feedbackLostFrames":stats.feedback_lost_frames,
+        "feedbackIntervalMs":stats.feedback_interval_ms,
+        "feedbackAgeMs":stats.feedback_age_ms})
 }
 
 pub fn info(info: &pb::ScreenInfo) -> serde_json::Value {
@@ -93,17 +102,43 @@ mod tests {
     fn runtime_encoder_status_keeps_scope_and_optional_legacy_status() {
         let mut report = pb::StatsReport::default();
         assert!(stats(2, 3, &report)["encoder"].is_null());
+        let legacy = stats(2, 3, &report);
+        assert!(legacy["feedbackReceivedFrames"].is_null());
+        assert!(legacy["feedbackLostFrames"].is_null());
+        assert!(legacy["feedbackIntervalMs"].is_null());
+        assert!(legacy["feedbackAgeMs"].is_null());
         report.encoder = Some(pb::EncoderStatus {
             name: "MF HEVC".into(),
             hardware: true,
             fallback_reason: "原生硬件编码不可用".into(),
+            gpu_transform: Some(false),
+            input_queue_depth: Some(1),
+            input_drops: Some(2),
         });
+        report.transport_budget_kbps = 6000;
+        report.transport_budget_age_ms = Some(1250);
+        report.rate_control_reason = "传输预算收缩".into();
+        report.feedback_received_frames = Some(4);
+        report.feedback_lost_frames = Some(2);
+        report.feedback_interval_ms = Some(1200);
+        report.feedback_age_ms = Some(750);
         let value = stats(2, 3, &report);
         assert_eq!(value["streamId"], 2);
         assert_eq!(value["generation"], 3);
         assert_eq!(value["encoder"]["name"], "MF HEVC");
         assert_eq!(value["encoder"]["hardware"], true);
         assert_eq!(value["encoder"]["fallbackReason"], "原生硬件编码不可用");
+        assert_eq!(value["encoder"]["gpuTransform"], false);
+        assert_eq!(value["encoder"]["inputQueueDepth"], 1);
+        assert_eq!(value["encoder"]["inputDrops"], 2);
+        assert!(value["clientReceivedAtUs"].as_u64().is_some());
+        assert_eq!(value["transportBudgetKbps"], 6000);
+        assert_eq!(value["transportBudgetAgeMs"], 1250);
+        assert_eq!(value["rateControlReason"], "传输预算收缩");
+        assert_eq!(value["feedbackReceivedFrames"], 4);
+        assert_eq!(value["feedbackLostFrames"], 2);
+        assert_eq!(value["feedbackIntervalMs"], 1200);
+        assert_eq!(value["feedbackAgeMs"], 750);
     }
     #[test]
     fn input_rejects_stale_screen_generation_and_ownership_revision() {

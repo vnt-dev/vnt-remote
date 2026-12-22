@@ -153,12 +153,41 @@ pub struct OnlineDevice {
     pub direct: bool,
 }
 pub type Incoming = (SessionChannel, SocketAddr, Arc<Datagram>);
+
+fn spawn_forwarder(
+    cancel: CancellationToken,
+    mut rx: mpsc::Receiver<(SessionChannel, SocketAddr)>,
+    out: mpsc::Sender<Incoming>,
+    media: Arc<Datagram>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                item = rx.recv() => item,
+            };
+            let Some((channel, peer)) = item else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                result = out.send((channel, peer, media.clone())) => {
+                    if result.is_err() { break; }
+                }
+            }
+        }
+    })
+}
+
 struct Active {
     api: VntApi,
     endpoint: ApplicationEndpoint,
     datagrams: Arc<OverlayDatagrams>,
     cancel: CancellationToken,
     dialing: Arc<Mutex<()>>,
+    forward: tokio::task::JoinHandle<()>,
 }
 pub struct ServerLink {
     device_id: String,
@@ -213,14 +242,31 @@ impl ServerLink {
                 let _ = task.await;
             }
         }
-        if let Some(active) = self.active.write().await.take() {
-            active.cancel.cancel();
-            active.endpoint.close();
-        }
+        self.close_active().await;
         *self.status.write().await = LinkStatus {
             phase: "stopped".into(),
             ..Default::default()
         };
+    }
+    async fn close_active(&self) {
+        let Some(active) = self.active.write().await.take() else {
+            return;
+        };
+        let Active {
+            cancel,
+            endpoint,
+            mut forward,
+            ..
+        } = active;
+        cancel.cancel();
+        endpoint.close();
+        if tokio::time::timeout(Duration::from_secs(1), &mut forward)
+            .await
+            .is_err()
+        {
+            forward.abort();
+            let _ = forward.await;
+        }
     }
     pub async fn configure(self: &Arc<Self>, config: LinkConfig) -> Result<(), String> {
         config.validate()?;
@@ -243,7 +289,6 @@ impl ServerLink {
             tokio::pin!(run);
             let result = loop {
                 tokio::select! {
-                    _ = stopped.cancelled() => break Ok(()),
                     result = &mut run => break result,
                     Ok(()) = errors.changed() => {
                         let error = errors.borrow_and_update().clone();
@@ -260,10 +305,7 @@ impl ServerLink {
                     }
                 }
             };
-            if let Some(active) = this.active.write().await.take() {
-                active.cancel.cancel();
-                active.endpoint.close();
-            }
+            this.close_active().await;
             if let Err(error) = result {
                 let mut status = this.status.write().await;
                 status.phase = "error".into();
@@ -287,14 +329,23 @@ impl ServerLink {
             None
         };
         let core = config.core_config(&self.device_id)?;
-        let mut manager = RuntimeChangeManager::new_with_subscription_status(
-            core,
-            subscription,
-            Arc::new(InstanceLog::new("remote-desktop")),
-            connection_error,
-        )
-        .await?;
-        let result = self.run_manager(&mut manager, cancel, incoming).await;
+        let mut manager = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = RuntimeChangeManager::new_with_subscription_status(
+                core,
+                subscription,
+                Arc::new(InstanceLog::new("remote-desktop")),
+                connection_error,
+            ) => result?,
+        };
+        let result = {
+            let run_manager = self.run_manager(&mut manager, cancel.clone(), incoming);
+            tokio::pin!(run_manager);
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                result = &mut run_manager => result,
+            }
+        };
         manager.stop().await;
         result
     }
@@ -316,34 +367,17 @@ impl ServerLink {
             let datagrams = Arc::new(OverlayDatagrams::default());
             datagrams.set_local(SocketAddr::from((network.ip, 29875)));
             let scope = cancel.child_token();
-            let (accepted, mut rx) = mpsc::channel(16);
+            let (accepted, rx) = mpsc::channel(16);
             vnt_net::overlay::listen(endpoint.clone(), datagrams.clone(), scope.clone(), accepted);
             let media = Arc::new(Datagram::overlay(datagrams.clone()));
-            let out = incoming.clone();
-            let forward_cancel = scope.clone();
-            tokio::spawn(async move {
-                loop {
-                    let item = tokio::select! {
-                        _ = forward_cancel.cancelled() => break,
-                        item = rx.recv() => item,
-                    };
-                    let Some((channel, peer)) = item else {
-                        break;
-                    };
-                    tokio::select! {
-                        _ = forward_cancel.cancelled() => break,
-                        result = out.send((channel, peer, media.clone())) => {
-                            if result.is_err() { break; }
-                        }
-                    }
-                }
-            });
+            let forward = spawn_forwarder(scope.clone(), rx, incoming.clone(), media.clone());
             *self.active.write().await = Some(Active {
                 api: api.clone(),
                 endpoint: endpoint.clone(),
                 datagrams,
                 cancel: scope.clone(),
                 dialing: Default::default(),
+                forward,
             });
             let cfg = api
                 .get_config()
@@ -357,17 +391,21 @@ impl ServerLink {
             };
             loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => { scope.cancel(); endpoint.close(); return Ok(()); },
+                    _ = cancel.cancelled() => { self.close_active().await; return Ok(()); },
                     _ = timer.tick() => { self.refresh(&api, &cfg.device_id).await; },
                     event = manager.next_event() => {
                         match event? {
                             RuntimeEvent::Changed(change) => {
                                 let outcome = manager.apply_change(&change).await?;
                                 if matches!(outcome, vnt_core::network_info::ChangeOutcome::Rebuilt) {
-                                    scope.cancel(); endpoint.close(); break;
+                                    self.close_active().await;
+                                    break;
                                 }
                             },
-                            RuntimeEvent::InstanceStopped => { scope.cancel(); endpoint.close(); anyhow::bail!("VNT 核心连接已停止"); }
+                            RuntimeEvent::InstanceStopped => {
+                                self.close_active().await;
+                                anyhow::bail!("VNT 核心连接已停止");
+                            }
                         }
                     }
                 }
@@ -776,6 +814,30 @@ mod tests {
         assert_eq!(original.snapshot().await.phase, "stopped");
         assert_eq!(links.snapshot().await[0].config_id, "b");
         links.stop().await;
+    }
+    #[tokio::test]
+    async fn canceled_forwarder_reclaims_handle_without_publishing_stale_session() {
+        let (accepted, rx) = mpsc::channel(1);
+        let (out, mut incoming) = mpsc::channel(1);
+        let media = Arc::new(Datagram::overlay(Arc::new(OverlayDatagrams::default())));
+        let cancel = CancellationToken::new();
+        let mut forward = spawn_forwarder(cancel.clone(), rx, out, media);
+        cancel.cancel();
+
+        let (stream, _peer) = tokio::io::duplex(64);
+        accepted
+            .send((
+                SessionChannel::new(stream),
+                SocketAddr::from(([127, 0, 0, 1], 29875)),
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), &mut forward)
+            .await
+            .expect("forwarder did not stop after cancellation")
+            .expect("forwarder task panicked");
+        assert!(incoming.try_recv().is_err());
     }
     #[tokio::test]
     async fn equal_connection_ids_and_addresses_are_routed_by_profile_and_group() {

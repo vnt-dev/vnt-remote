@@ -40,6 +40,31 @@ pub struct OverlayDatagrams {
     subscribers: std::sync::Mutex<HashMap<IpAddr, tokio::sync::broadcast::Sender<Vec<u8>>>>,
     pub(crate) local: std::sync::RwLock<SocketAddr>,
 }
+const OVERLAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const OVERLAY_KEEPALIVE_MAGIC: [u8; 4] = *b"VNTK";
+const OVERLAY_KEEPALIVE_PING: u8 = 1;
+const OVERLAY_KEEPALIVE_PONG: u8 = 2;
+
+fn overlay_keepalive(kind: u8) -> Bytes {
+    let mut packet = Vec::with_capacity(17);
+    packet.extend(0u64.to_be_bytes());
+    packet.extend(0u16.to_be_bytes());
+    packet.extend(1u16.to_be_bytes());
+    packet.extend(OVERLAY_KEEPALIVE_MAGIC);
+    packet.push(kind);
+    Bytes::from(packet)
+}
+
+fn overlay_keepalive_kind(packet: &[u8]) -> Option<u8> {
+    (packet.len() == 17
+        && packet[..8] == 0u64.to_be_bytes()
+        && packet[8..10] == 0u16.to_be_bytes()
+        && packet[10..12] == 1u16.to_be_bytes()
+        && packet[12..16] == OVERLAY_KEEPALIVE_MAGIC)
+        .then_some(packet[16])
+        .filter(|kind| matches!(*kind, OVERLAY_KEEPALIVE_PING | OVERLAY_KEEPALIVE_PONG))
+}
+
 impl Default for OverlayDatagrams {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(1024);
@@ -84,8 +109,23 @@ impl OverlayDatagrams {
                 bytes: usize,
             }
             let mut packets = HashMap::<u64, Partial>::new();
+            let mut keepalive = tokio::time::interval(OVERLAY_KEEPALIVE_INTERVAL);
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let data = tokio::select! { _ = cancel.cancelled() => break, result = connection.read_datagram() => match result { Ok(data) => data, Err(_) => break } };
+                let data = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = keepalive.tick() => {
+                        let _ = connection.send_datagram(overlay_keepalive(OVERLAY_KEEPALIVE_PING));
+                        continue;
+                    }
+                    result = connection.read_datagram() => match result { Ok(data) => data, Err(_) => break }
+                };
+                if let Some(kind) = overlay_keepalive_kind(&data) {
+                    if kind == OVERLAY_KEEPALIVE_PING {
+                        let _ = connection.send_datagram(overlay_keepalive(OVERLAY_KEEPALIVE_PONG));
+                    }
+                    continue;
+                }
                 if data.len() < 12 {
                     continue;
                 }
@@ -135,6 +175,7 @@ impl OverlayDatagrams {
         });
     }
 }
+
 impl Datagram {
     /// QUIC's path state is authoritative. Native UDP has no transport CC.
     pub async fn congestion_snapshot(&self, target: SocketAddr) -> Option<(Duration, u64)> {
@@ -311,5 +352,41 @@ impl Datagram {
                 Ok((packet.len(), peer))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_keepalive_is_distinct_from_application_datagrams() {
+        for kind in [OVERLAY_KEEPALIVE_PING, OVERLAY_KEEPALIVE_PONG] {
+            let packet = overlay_keepalive(kind);
+            assert_eq!(overlay_keepalive_kind(&packet), Some(kind));
+        }
+
+        assert_eq!(overlay_keepalive_kind(&overlay_keepalive(3)), None);
+        assert_eq!(overlay_keepalive_kind(&[0; 17]), None);
+        let application_packet = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            b'V',
+            b'N',
+            b'T',
+            b'K',
+            OVERLAY_KEEPALIVE_PING,
+        ];
+        assert_eq!(overlay_keepalive_kind(&application_packet), None);
     }
 }

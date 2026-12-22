@@ -460,6 +460,9 @@ message EncoderStatus {
   string name = 1; // 实际编码实例，不能用协商阶段的能力名称代替
   bool hardware = 2;
   string fallback_reason = 3; // 无回退时为空
+  optional bool gpu_transform = 4; // 当前实例能否使用 GPU 输入/转换路径
+  optional uint32 input_queue_depth = 5;
+  optional uint64 input_drops = 6; // 当前编码器实例累计丢弃的输入帧
 }
 
 message StatsReport {
@@ -473,6 +476,13 @@ message StatsReport {
   uint32 applied_bitrate_kbps = 8;
   optional uint32 loss_permille = 9;
   EncoderStatus encoder = 10; // 可缺省，兼容此前 v4 对端
+  uint32 transport_budget_kbps = 11; // 传输层允许的视频载荷预算；0 表示尚无估计
+  optional uint32 transport_budget_age_ms = 12;
+  string rate_control_reason = 13;
+  optional uint32 feedback_received_frames = 14;
+  optional uint32 feedback_lost_frames = 15;
+  optional uint32 feedback_interval_ms = 16;
+  optional uint32 feedback_age_ms = 17;
 }
 
 // C→S, one report per second, including when no video arrives.

@@ -9,6 +9,10 @@ const FRESH: Duration = Duration::from_secs(3);
 const BITRATE_INTERVAL: Duration = Duration::from_secs(1);
 const TIER_INTERVAL: Duration = Duration::from_secs(3);
 const HEALTHY_WINDOW: Duration = Duration::from_secs(5);
+#[cfg(any(windows, test))]
+const BUDGET_STALE_AFTER: Duration = Duration::from_secs(5);
+#[cfg(any(windows, test))]
+const BUDGET_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const SCALES: [u32; 4] = [1000, 833, 667, 500];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +21,13 @@ pub struct Target {
     pub kbps: u32,
     pub peak_kbps: u32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedbackSample {
+    pub received_frames: u32,
+    pub lost_frames: u32,
+    pub interval_ms: u32,
+    pub age_ms: u32,
+}
 #[derive(Default)]
 struct InboxState {
     sequence: u64,
@@ -24,20 +35,23 @@ struct InboxState {
     latest: Option<(pb::LinkFeedback, Instant)>,
 }
 #[derive(Default)]
-pub struct FeedbackInbox(Mutex<InboxState>, std::sync::atomic::AtomicU64);
+pub struct FeedbackInbox(
+    Mutex<InboxState>,
+    Mutex<Option<(pb::TransportEstimate, Instant)>>,
+);
 impl FeedbackInbox {
     pub fn set_budget(&self, budget: pb::TransportEstimate) {
-        self.1.store(
-            (u64::from(budget.video_peak_kbps) << 32) | u64::from(budget.video_kbps),
-            std::sync::atomic::Ordering::Release,
-        );
+        *self.1.lock().unwrap() = Some((budget, Instant::now()));
     }
     pub fn budget(&self) -> Option<pb::TransportEstimate> {
-        let value = self.1.load(std::sync::atomic::Ordering::Acquire);
-        (value > 0).then_some(pb::TransportEstimate {
-            video_kbps: value as u32,
-            video_peak_kbps: (value >> 32) as u32,
-        })
+        self.1.lock().unwrap().as_ref().map(|(budget, _)| *budget)
+    }
+    pub fn budget_age(&self, now: Instant) -> Option<Duration> {
+        self.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, updated)| now.saturating_duration_since(*updated))
     }
     pub fn publish(&self, report: pb::LinkFeedback, now: Instant) -> bool {
         if !vnt_proto::validation::valid_link_feedback(&report) {
@@ -76,7 +90,10 @@ pub struct SendCongestion {
     speed: bool,
     sequence: u64,
     last_feedback: Option<Instant>,
+    latest_feedback: Option<(u32, u32, u32)>,
     last_held_frame: Option<Instant>,
+    #[cfg(any(windows, test))]
+    last_budget_probe: Option<Instant>,
     loss: Option<u32>,
     rtt_history: VecDeque<(Instant, u32)>,
     bad_streak: u32,
@@ -110,7 +127,10 @@ impl SendCongestion {
             speed: false,
             sequence: 0,
             last_feedback: None,
+            latest_feedback: None,
             last_held_frame: None,
+            #[cfg(any(windows, test))]
+            last_budget_probe: None,
             loss: None,
             rtt_history: VecDeque::new(),
             bad_streak: 0,
@@ -169,10 +189,24 @@ impl SendCongestion {
     pub fn applied(&self) -> Target {
         self.applied
     }
+    pub fn transport_budget_kbps(&self) -> Option<u32> {
+        self.transport_budget.then_some(self.budget)
+    }
     pub fn loss_permille(&self, now: Instant) -> Option<u32> {
         self.last_feedback
             .filter(|t| now.saturating_duration_since(*t) <= FRESH)
             .and(self.loss)
+    }
+    pub fn feedback_sample(&self, now: Instant) -> Option<FeedbackSample> {
+        let received_at = self.last_feedback?;
+        let (received_frames, lost_frames, interval_ms) = self.latest_feedback?;
+        let age = now.saturating_duration_since(received_at);
+        (age <= FRESH).then_some(FeedbackSample {
+            received_frames,
+            lost_frames,
+            interval_ms,
+            age_ms: age.as_millis().min(u32::MAX as u128) as u32,
+        })
     }
     pub fn reconfigure_due(&self, now: Instant) -> bool {
         self.applied != self.target() && elapsed(self.last_attempt, now, BITRATE_INTERVAL)
@@ -238,6 +272,36 @@ impl SendCongestion {
     pub fn on_unchanged_frame(&mut self, now: Instant) {
         self.last_held_frame = Some(now);
     }
+    #[cfg(any(windows, test))]
+    pub fn held_quality_refresh_due(&self, now: Instant) -> bool {
+        let target = self.target();
+        (target.kbps, target.peak_kbps) != (self.applied.kbps, self.applied.peak_kbps)
+            && self.reconfigure_due(now)
+    }
+    #[cfg(any(windows, test))]
+    pub fn held_budget_probe_due(&self, now: Instant, budget_age: Option<Duration>) -> bool {
+        self.transport_budget
+            && self.budget < self.limits.kbps
+            && budget_age.is_some_and(|age| age >= BUDGET_STALE_AFTER)
+            && self.target() == self.applied
+            && self
+                .healthy_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY_WINDOW)
+            && self
+                .last_feedback
+                .is_some_and(|last| now.saturating_duration_since(last) <= FRESH)
+            && self
+                .last_held_frame
+                .is_some_and(|held| now.saturating_duration_since(held) < Duration::from_secs(2))
+            && self
+                .last_local_pressure
+                .is_none_or(|last| now.saturating_duration_since(last) > BITRATE_INTERVAL)
+            && elapsed(self.last_budget_probe, now, BUDGET_PROBE_INTERVAL)
+    }
+    #[cfg(any(windows, test))]
+    pub fn attempted_held_budget_probe(&mut self, now: Instant) {
+        self.last_budget_probe = Some(now);
+    }
     pub fn on_feedback(&mut self, report: pb::LinkFeedback, now: Instant) {
         if report.sequence <= self.sequence || !vnt_proto::validation::valid_link_feedback(&report)
         {
@@ -253,6 +317,11 @@ impl SendCongestion {
         }
         self.sequence = report.sequence;
         self.last_feedback = Some(now);
+        self.latest_feedback = Some((
+            report.received_frames,
+            report.lost_frames,
+            report.interval_ms,
+        ));
         if let Some(ratio) = report
             .fec
             .iter()
@@ -284,11 +353,15 @@ impl SendCongestion {
         let intentionally_idle = self
             .last_held_frame
             .is_some_and(|held| now.saturating_duration_since(held) < Duration::from_secs(2));
-        let severe = self.loss.is_some_and(|l| l >= 100)
+        let severe = (total >= 10 && self.loss.is_some_and(|l| l >= 100))
             || (!intentionally_idle && report.frame_gap_ms.is_some_and(|gap| gap >= 1000));
         let bad = severe
             || (total >= 10 && self.loss.is_some_and(|l| l >= 30))
             || delta.zip(baseline).is_some_and(|(d, b)| d > 50.max(b / 2));
+        let unimpeded_idle = intentionally_idle
+            && report.received_frames == 0
+            && report.received_bytes == 0
+            && report.lost_frames == 0;
         if bad {
             self.healthy_since = None;
             self.bad_streak = self.bad_streak.saturating_add(1);
@@ -299,8 +372,8 @@ impl SendCongestion {
         } else {
             self.bad_streak = 0;
             self.network_bad_since = None;
-            if report.received_frames > 0
-                && self.loss.is_some_and(|l| l <= 10)
+            if (unimpeded_idle
+                || (report.received_frames > 0 && self.loss.is_some_and(|l| l <= 10)))
                 && delta.is_some_and(|d| d < 20)
                 && self
                     .last_local_pressure
@@ -346,14 +419,18 @@ impl SendCongestion {
         if self
             .healthy_since
             .is_none_or(|since| now.saturating_duration_since(since) < HEALTHY_WINDOW)
-            || !elapsed(self.last_recovery, now, HEALTHY_WINDOW)
+            || !elapsed(self.last_recovery, now, BITRATE_INTERVAL)
+            || self.target() != self.applied
         {
             return;
         }
         if self.target.fps < self.limits.fps {
             self.target.fps = (self.target.fps + 5).min(self.limits.fps);
         } else if self.target.kbps < self.limits.kbps.min(self.budget) {
-            self.target.kbps = (self.target.kbps + (self.target.kbps / 10).max(100))
+            self.target.kbps = self
+                .target
+                .kbps
+                .saturating_add((self.target.kbps / 2).max(500))
                 .min(self.limits.kbps)
                 .min(self.budget);
         } else if self.target.kbps == self.limits.kbps.min(self.budget) && self.scale > 0 {
@@ -392,6 +469,94 @@ mod tests {
         }
     }
     #[test]
+    fn transport_budget_age_tracks_the_latest_estimate() {
+        let inbox = FeedbackInbox::default();
+        let budget = pb::TransportEstimate {
+            video_kbps: 100,
+            video_peak_kbps: 0,
+        };
+        inbox.set_budget(budget);
+        let at = Instant::now() + Duration::from_secs(6);
+        assert_eq!(inbox.budget(), Some(budget));
+        assert!(inbox.budget_age(at).unwrap() >= Duration::from_secs(6));
+
+        inbox.set_budget(pb::TransportEstimate {
+            video_kbps: 2000,
+            video_peak_kbps: 0,
+        });
+        assert!(inbox.budget_age(Instant::now()).unwrap() < Duration::from_secs(1));
+    }
+    #[test]
+    fn feedback_sample_reports_counts_and_expires_with_feedback() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        let mut sample = report(1, 2, Some(20));
+        sample.received_frames = 4;
+        sample.lost_frames = 2;
+        sample.interval_ms = 1200;
+        c.on_feedback(sample, start);
+
+        assert_eq!(
+            c.feedback_sample(start + Duration::from_millis(750)),
+            Some(FeedbackSample {
+                received_frames: 4,
+                lost_frames: 2,
+                interval_ms: 1200,
+                age_ms: 750,
+            })
+        );
+        assert_eq!(
+            c.feedback_sample(start + FRESH + Duration::from_millis(1)),
+            None
+        );
+    }
+    #[test]
+    fn a_high_loss_ratio_from_a_tiny_window_does_not_reduce_quality() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        let mut small_sample = report(1, 0, Some(20));
+        small_sample.received_frames = 1;
+        small_sample.lost_frames = 2;
+        small_sample.received_bytes = 10_000;
+        small_sample.frame_gap_ms = Some(350);
+
+        c.on_feedback(small_sample, now);
+
+        assert_eq!(c.loss_permille(now), Some(666));
+        assert_eq!(c.target().kbps, 8000);
+        assert_eq!(c.quality(), vnt_codec::QualityTier::Balanced);
+    }
+    #[test]
+    fn sustained_loss_with_enough_samples_and_no_frame_gap_still_degrades() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        let mut sample = report(1, 0, Some(20));
+        sample.received_frames = 3;
+        sample.lost_frames = 7;
+        sample.received_bytes = 30_000;
+        sample.frame_gap_ms = Some(350);
+
+        c.on_feedback(sample, now);
+
+        assert_eq!(c.target().kbps, 5600);
+        assert_eq!(c.quality(), vnt_codec::QualityTier::Speed);
+    }
+    #[test]
+    fn a_long_frame_gap_still_degrades_without_a_loss_sample() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        let mut stalled = report(1, 0, Some(20));
+        stalled.received_frames = 0;
+        stalled.lost_frames = 0;
+        stalled.received_bytes = 0;
+        stalled.frame_gap_ms = Some(1000);
+
+        c.on_feedback(stalled, now);
+
+        assert_eq!(c.target().kbps, 5600);
+        assert_eq!(c.quality(), vnt_codec::QualityTier::Speed);
+    }
+    #[test]
     fn bitrate_target_and_pressure_control_quality_without_a_mode() {
         let now = Instant::now();
         let mut c = SendCongestion::new(12000, 144);
@@ -418,8 +583,159 @@ mod tests {
         assert_eq!(c.target().kbps, 8000);
 
         idle.sequence = 2;
+        c.on_unchanged_frame(now + Duration::from_secs(3));
         c.on_feedback(idle, now + Duration::from_secs(3));
-        assert_eq!(c.target().kbps, 5600);
+        assert_eq!(c.target().kbps, 8000);
+    }
+    #[test]
+    fn held_idle_feedback_recovers_within_budget_and_requests_one_quality_refresh() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 1000,
+                video_peak_kbps: 0,
+            },
+            start,
+        );
+
+        let mut now = start;
+        let mut sequence = 0;
+        while c.target().kbps > 100 {
+            sequence += 1;
+            c.on_feedback(report(sequence, 3, Some(20)), now);
+            now += Duration::from_secs(1);
+        }
+        c.applied_successfully(c.target());
+        assert!(!c.held_quality_refresh_due(now));
+
+        let mut idle = report(sequence + 1, 0, Some(20));
+        idle.received_frames = 0;
+        idle.received_bytes = 0;
+        idle.frame_gap_ms = Some(60_000);
+        for elapsed in 0..=10 {
+            let at = now + Duration::from_secs(elapsed);
+            if elapsed > 0 {
+                idle.sequence += 1;
+            }
+            c.on_unchanged_frame(at);
+            c.on_feedback(idle.clone(), at);
+            c.tick(at);
+        }
+
+        assert!(c.target().kbps > 100);
+        assert!(c.target().kbps <= 1000);
+        assert!(c.held_quality_refresh_due(now + Duration::from_secs(10)));
+        c.applied_successfully(c.target());
+        assert!(!c.held_quality_refresh_due(now + Duration::from_secs(10)));
+    }
+    #[test]
+    fn held_idle_feedback_with_loss_still_reduces_target() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 30);
+        c.on_unchanged_frame(now);
+        let before = c.target().kbps;
+        c.on_feedback(report(1, 3, Some(20)), now);
+        assert!(c.target().kbps < before);
+    }
+    #[test]
+    fn held_idle_budget_probe_refreshes_stale_estimates_without_exceeding_them() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(30_000, 60);
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 100,
+                video_peak_kbps: 0,
+            },
+            start,
+        );
+        c.applied_successfully(c.target());
+
+        let mut idle = report(1, 0, Some(16));
+        idle.received_frames = 0;
+        idle.received_bytes = 0;
+        idle.frame_gap_ms = Some(60_000);
+        for elapsed in 0..=5 {
+            let at = start + Duration::from_secs(elapsed);
+            idle.sequence = elapsed + 1;
+            c.on_unchanged_frame(at);
+            c.on_feedback(idle.clone(), at);
+            c.tick(at);
+        }
+
+        let due = start + Duration::from_secs(5);
+        assert!(c.held_budget_probe_due(due, Some(BUDGET_STALE_AFTER)));
+        assert_eq!(c.target().kbps, 100);
+        c.attempted_held_budget_probe(due);
+        for elapsed in 6..=10 {
+            let at = start + Duration::from_secs(elapsed);
+            idle.sequence = elapsed + 1;
+            c.on_unchanged_frame(at);
+            c.on_feedback(idle.clone(), at);
+            if elapsed == 6 {
+                assert!(!c.held_budget_probe_due(at, Some(Duration::from_secs(6))));
+            }
+        }
+        let next_probe = start + Duration::from_secs(10);
+        assert!(c.held_budget_probe_due(next_probe, Some(Duration::from_secs(10))));
+
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 1000,
+                video_peak_kbps: 0,
+            },
+            next_probe,
+        );
+        assert!(c.target().kbps <= 1000);
+    }
+    #[test]
+    fn healthy_recovery_rises_quickly_only_after_successful_reconfiguration() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(30_000, 60);
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 30_000,
+                video_peak_kbps: 0,
+            },
+            start,
+        );
+
+        for second in 0..=15 {
+            let at = start + Duration::from_secs(second);
+            c.on_feedback(report(second + 1, 0, Some(16)), at);
+            c.tick(at);
+            if c.reconfigure_due(at) {
+                c.attempted(at);
+                c.applied_successfully(c.target());
+            }
+        }
+
+        assert_eq!(c.target().kbps, 30_000);
+    }
+    #[test]
+    fn healthy_recovery_does_not_stack_while_encoder_reconfiguration_is_pending() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(30_000, 60);
+        c.target.kbps = 100;
+        c.applied_successfully(c.target());
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 30_000,
+                video_peak_kbps: 0,
+            },
+            start,
+        );
+
+        for second in 0..=5 {
+            let at = start + Duration::from_secs(second);
+            c.on_feedback(report(second + 1, 0, Some(16)), at);
+            c.tick(at);
+        }
+        let first_probe = c.target().kbps;
+        assert_eq!(first_probe, 600);
+        c.on_feedback(report(7, 0, Some(16)), start + Duration::from_secs(6));
+        c.tick(start + Duration::from_secs(6));
+        assert_eq!(c.target().kbps, first_probe);
     }
     #[test]
     fn no_recovery_before_five_healthy_seconds_or_from_stale_feedback() {
@@ -427,6 +743,7 @@ mod tests {
         let mut c = SendCongestion::new(8000, 30);
         c.on_feedback(report(1, 3, Some(20)), now);
         let reduced = c.target();
+        c.applied_successfully(reduced);
         for second in 1..=5 {
             c.on_feedback(
                 report(second + 1, 0, Some(20)),
@@ -448,6 +765,7 @@ mod tests {
         let now = Instant::now();
         let mut c = SendCongestion::new(8000, 30);
         c.on_feedback(report(1, 3, Some(20)), now);
+        c.applied_successfully(c.target());
         for second in 1..=10 {
             let mut r = report(second + 1, 0, Some(20));
             r.received_frames = 0;
@@ -562,6 +880,7 @@ mod tests {
         c.scale = 2;
         c.speed = true;
         c.target.kbps = 8000;
+        c.applied_successfully(c.target());
         for second in 0..5 {
             c.on_feedback(
                 report(second + 1, 0, Some(5)),

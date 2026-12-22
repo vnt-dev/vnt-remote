@@ -21,6 +21,16 @@ pub fn app_edition() -> &'static str {
 }
 
 #[tauri::command]
+pub fn agent_skill_status() -> Result<crate::agent_skill::SkillStatus, String> {
+    crate::agent_skill::status()
+}
+
+#[tauri::command]
+pub fn set_agent_skill_installed(enabled: bool) -> Result<crate::agent_skill::SkillStatus, String> {
+    crate::agent_skill::set_installed(enabled)
+}
+
+#[tauri::command]
 pub fn open_release_page() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -452,7 +462,7 @@ pub async fn desktop_update_handoff(app: tauri::AppHandle, preparing: bool) -> R
     }
 }
 
-async fn host_status(
+pub(crate) async fn host_status(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<crate::ServerStatus, String> {
@@ -614,14 +624,23 @@ pub async fn open_control_window(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     window: tauri::WebviewWindow,
-    mut params: ConnectParams,
+    params: ConnectParams,
 ) -> Result<String, String> {
-    params.validate()?;
     let size = window
         .current_monitor()
         .ok()
         .flatten()
         .map(|m| (m.size().width, m.size().height));
+    open_control_window_with_size(app, &state, params, size).await
+}
+
+pub(crate) async fn open_control_window_with_size(
+    app: tauri::AppHandle,
+    state: &AppState,
+    mut params: ConnectParams,
+    size: Option<(u32, u32)>,
+) -> Result<String, String> {
+    params.validate()?;
     let notice = resolve_screen_target(&mut params, size);
     let id = state
         .next_window

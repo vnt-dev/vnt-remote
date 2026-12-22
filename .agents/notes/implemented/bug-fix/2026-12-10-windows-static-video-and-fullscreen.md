@@ -25,6 +25,7 @@ Windows 视频使用 DirectComposition。D3D11 交换链在远程窗口内以独
 - [Windows 流恢复](2026-12-08-windows-stream-recovery.md)记录了队列背压和代次隔离，可靠发送完成后更新恢复状态沿用这份契约。
 - [原生媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)记录了最新帧呈现与 GPU 资源生命周期，Windows 交换链段落采用本次决策。
 - [Windows 低码率桌面画质](../architecture/2026-12-10-bounded-desktop-rate-control.md)记录了 QSV VBR 码控决策和双机基线，本篇持有静止场景的后续验证。UU 已安装二进制中可见的脏矩形采集和 QSV 参数不足以识别测试会话的分块传输方式。
+- [静止桌面的受限画质恢复](2026-12-20-static-quality-recovery.md)在保持静帧节能规则的同时，允许有新鲜健康证据的零帧反馈参与逐级恢复，并仅在编码目标上调后刷新一次静止画质。
 
 ## Alternatives considered
 

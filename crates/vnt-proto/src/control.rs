@@ -800,10 +800,20 @@ mod tests {
             applied_fps: 30,
             applied_bitrate_kbps: 8000,
             loss_permille: Some(0),
+            transport_budget_kbps: 6000,
+            transport_budget_age_ms: Some(1250),
+            rate_control_reason: "链路持续稳定，逐级恢复".into(),
+            feedback_received_frames: Some(28),
+            feedback_lost_frames: Some(2),
+            feedback_interval_ms: Some(1000),
+            feedback_age_ms: Some(400),
             encoder: Some(pb::EncoderStatus {
                 name: "MF HEVC".into(),
                 hardware: true,
                 fallback_reason: "原生硬件编码不可用".into(),
+                gpu_transform: Some(false),
+                input_queue_depth: Some(1),
+                input_drops: Some(2),
             }),
             ..Default::default()
         };

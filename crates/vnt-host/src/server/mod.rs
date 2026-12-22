@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::EventSink;
-use congestion::{FeedbackInbox, KeyframeGate, SendCongestion};
+use congestion::{FeedbackInbox, FeedbackSample, KeyframeGate, SendCongestion};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -2590,7 +2590,8 @@ fn pipeline_loop(
     let session_clock = Instant::now();
     let mut desktop_generation = 0;
     macro_rules! announce_config {
-        ($width:expr, $height:expr, $fps:expr) => {{
+        ($width:expr, $height:expr, $fps:expr, $reason:expr) => {{
+            let epoch = dependencies.epoch() + 1;
             if !control_connected.load(Ordering::Acquire) {
                 udp_reconfigure.store(true, Ordering::Release);
             }
@@ -2607,7 +2608,7 @@ fn pipeline_loop(
                             (true, true) => pb::VideoFormat::VideoHdr44410,
                         } as i32,
                         video_format_reason: runtime_format_reason.clone(),
-                        epoch: dependencies.epoch() + 1,
+                        epoch,
                         width: $width,
                         height: $height,
                         fps: $fps,
@@ -2619,6 +2620,15 @@ fn pipeline_loop(
                 fatal!("流参数更新无法送达，结束会话");
                 break;
             }
+            tracing::info!(
+                reset_reason = $reason,
+                epoch,
+                desktop_generation,
+                width = $width,
+                height = $height,
+                fps = $fps,
+                "Advertising video stream reset"
+            );
             config_revision += 1;
             dependencies.reset(config_revision);
         }};
@@ -2897,6 +2907,7 @@ fn pipeline_loop(
             hdr_wait_since = None;
         }
         let now = Instant::now();
+        let transport_budget_age = feedback.budget_age(now);
         if let Some(mut budget) = feedback.budget() {
             let accepts_peak = cfg!(windows)
                 && codec == vnt_proto::Codec::Hevc
@@ -2980,6 +2991,8 @@ fn pipeline_loop(
             let secs = el.as_secs_f64();
             let (sent_frames, sent_bytes) = sent_stats.take();
             let target = congestion.target();
+            let transport_budget_kbps = congestion.transport_budget_kbps().unwrap_or_default();
+            let feedback_sample: Option<FeedbackSample> = congestion.feedback_sample(now);
             if control_tx.capacity() > 8 {
                 let _ = control_tx.try_send(ControlMessage::StatsReport(pb::StatsReport {
                     fps: (sent_frames as f64 / secs) as u32,
@@ -2991,10 +3004,21 @@ fn pipeline_loop(
                     applied_fps: congestion.applied().fps,
                     applied_bitrate_kbps: congestion.applied().kbps,
                     loss_permille: congestion.loss_permille(now),
+                    transport_budget_kbps,
+                    transport_budget_age_ms: transport_budget_age
+                        .map(|age| age.as_millis().min(u32::MAX as u128) as u32),
+                    rate_control_reason: congestion.reason.to_owned(),
+                    feedback_received_frames: feedback_sample.map(|sample| sample.received_frames),
+                    feedback_lost_frames: feedback_sample.map(|sample| sample.lost_frames),
+                    feedback_interval_ms: feedback_sample.map(|sample| sample.interval_ms),
+                    feedback_age_ms: feedback_sample.map(|sample| sample.age_ms),
                     encoder: Some(pb::EncoderStatus {
                         name: encoder.name().to_owned(),
                         hardware: encoder.is_hardware(),
                         fallback_reason: encoder.fallback_reason().to_owned(),
+                        gpu_transform: Some(encoder.runtime_capabilities().gpu_transform),
+                        input_queue_depth: encoder.input_queue_depth(),
+                        input_drops: encoder.dropped_input_frames(),
                     }),
                 }));
             }
@@ -3046,6 +3070,14 @@ fn pipeline_loop(
             .map(|p| p.width != frame.width || p.height != frame.height)
             .unwrap_or(true);
         #[cfg(windows)]
+        let mut held_quality_refresh = false;
+        #[cfg(windows)]
+        let mut held_budget_probe = false;
+        #[cfg(windows)]
+        let restore_quality = encoder.runtime_capabilities().quality_tiers
+            && congestion.quality() == vnt_codec::QualityTier::Balanced
+            && cur_quality != Some(vnt_codec::QualityTier::Balanced);
+        #[cfg(windows)]
         {
             let native = source_frame
                 .native
@@ -3063,7 +3095,16 @@ fn pipeline_loop(
                         // Give the encoder time to refine the new static image.
                         if now.duration_since(*since) >= Duration::from_millis(750) {
                             congestion.on_unchanged_frame(now);
-                            continue;
+                            held_quality_refresh = congestion.held_quality_refresh_due(now)
+                                || (restore_quality && congestion.retry_ready(now));
+                            held_budget_probe =
+                                congestion.held_budget_probe_due(now, transport_budget_age);
+                            if held_budget_probe {
+                                congestion.attempted_held_budget_probe(now);
+                            }
+                            if !held_quality_refresh && !held_budget_probe {
+                                continue;
+                            }
                         }
                     }
                     _ => still_source = Some((content, embedded, now)),
@@ -3156,7 +3197,12 @@ fn pipeline_loop(
             congestion.applied_successfully(target);
             // First capture may already differ from the monitor dimensions in
             // Welcome (a display mode switch can race the handshake).
-            announce_config!(frame.width, frame.height, cur_fps);
+            let reset_reason = if cur_params.is_some() {
+                "capture_dimensions_changed"
+            } else {
+                "initial_stream_configuration"
+            };
+            announce_config!(frame.width, frame.height, cur_fps, reset_reason);
             encoder.take_stream_restart();
             output_permits.clear();
             frame_timings.clear();
@@ -3208,10 +3254,28 @@ fn pipeline_loop(
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
                     if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
-                        announce_config!(frame.width, frame.height, target.fps);
+                        tracing::warn!(
+                            reset_reason = "adaptive_encoder_rebuilt",
+                            target_fps = target.fps,
+                            target_bitrate_kbps = target.kbps,
+                            target_peak_bitrate_kbps = target.peak_kbps,
+                            applied_bitrate_kbps = applied.kbps,
+                            ?result,
+                            "Adaptive encoder rebuild resets the stream"
+                        );
+                        announce_config!(
+                            frame.width,
+                            frame.height,
+                            target.fps,
+                            "adaptive_encoder_rebuilt"
+                        );
                         encoder.take_stream_restart();
                         output_permits.clear();
                         frame_timings.clear();
+                        keyframe_gate.request_urgent();
+                    }
+                    #[cfg(windows)]
+                    if held_quality_refresh && (target != applied || restore_quality) {
                         keyframe_gate.request_urgent();
                     }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
@@ -3243,6 +3307,11 @@ fn pipeline_loop(
                     );
                 }
             }
+        }
+
+        #[cfg(windows)]
+        if held_budget_probe {
+            keyframe_gate.request_urgent();
         }
 
         // Throttle forced IDRs, not the video stream. A refresh request can be
@@ -3347,7 +3416,12 @@ fn pipeline_loop(
         if encoder.take_stream_restart() {
             // The replacement may already have produced its first keyframe.
             // Keep this submission's permit and timing under the new epoch.
-            announce_config!(frame.width, frame.height, cur_fps);
+            announce_config!(
+                frame.width,
+                frame.height,
+                cur_fps,
+                "encoder_reported_restart"
+            );
             output_permits.retain(|pts, _| *pts == pts_ms);
             frame_timings.retain(|(pts, _, _)| *pts == pts_ms);
             if !packets.iter().any(|packet| packet.keyframe) {

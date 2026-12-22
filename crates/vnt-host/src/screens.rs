@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::DuplexStream,
@@ -328,6 +328,15 @@ pub struct Transport {
     pub started: Arc<dyn Fn(&pb::Welcome) + Send + Sync>,
 }
 
+fn recoverable_video_send_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::NotConnected
+    ) || error.to_string() == "VNT media peer offline"
+}
+
 async fn next_event(workers: &mut [Worker], next: &mut usize) -> (usize, Option<Msg>) {
     poll_fn(|cx| {
         for lane in 0..3 {
@@ -476,9 +485,22 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         sender.set_fec(fec);
         sender.set_repair(repair);
         let mut seq = vnt_net::udp::VideoSequence::default();
+        let mut waiting_keyframe = false;
+        let mut last_pressure_log = Instant::now() - Duration::from_secs(1);
         while let Some(msg) = video_rx.recv().await {
             if let (Some(udp), Msg::ScreenPacket(packet)) = (&udp, &msg) {
                 if let Some(target) = *peer.read().await {
+                    let keyframe = if waiting_keyframe {
+                        match screen::unwrap(packet) {
+                            Some(Msg::VideoFrame(frame)) => frame.keyframe,
+                            _ => continue,
+                        }
+                    } else {
+                        false
+                    };
+                    if waiting_keyframe && !keyframe {
+                        continue;
+                    }
                     // Each screen owns its own pacing debt and wire sequence.
                     if let Err(error) = sender
                         .send_screen_frame(
@@ -491,9 +513,20 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                         )
                         .await
                     {
+                        if recoverable_video_send_error(&error) {
+                            waiting_keyframe = true;
+                            if last_pressure_log.elapsed() >= Duration::from_secs(1) {
+                                tracing::warn!(%error, "屏幕数据报暂时丢弃，等待关键帧恢复");
+                                last_pressure_log = Instant::now();
+                            }
+                            continue;
+                        }
                         tracing::warn!(%error, "屏幕数据报发送失败");
                         failed.store(true, Ordering::Release);
                         break;
+                    }
+                    if waiting_keyframe && keyframe {
+                        waiting_keyframe = false;
                     }
                 }
             } else if net.send_owned(msg).await.is_err() {
@@ -931,6 +964,26 @@ fn geometry(workers: &[Worker]) -> Vec<(u32, bool, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_udp_pressure_does_not_fail_the_screen_worker() {
+        assert!(recoverable_video_send_error(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "pacing window",
+        )));
+        assert!(recoverable_video_send_error(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "socket",
+        )));
+        assert!(recoverable_video_send_error(&std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "VNT media peer offline",
+        )));
+        assert!(!recoverable_video_send_error(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "peer",
+        )));
+    }
 
     fn test_worker() -> Worker {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);

@@ -53,6 +53,9 @@ cargo test --release -p vnt-net --lib --locked udp::tests::sustained_alternating
 # 自带移动棋盘窗口，测量真实主屏采集与硬件 H.264
 cargo run --release -p vnt-codec --example motion_encode -- 300
 
+# 独立测量 4K QSV：先取一张真实 GPU 纹理，之后重复送入编码器；不计抓屏等待、网络、解码或呈现
+cargo run --release -p vnt-codec --example qsv_4k_bench -- 600 60 hevc 30000
+
 # 确定性 4K、真实编解码与回环传输
 cargo test -p vnt-remote --release --test performance synthetic_4k_tcp_and_hybrid_keep_comparable_throughput -- --ignored --exact --nocapture --test-threads=1
 
@@ -66,6 +69,8 @@ cargo test -p vnt-remote --release --test performance ten_reconnections_release_
 $env:BENCH_OUT='target/throughput-matrix.txt'
 cargo test -p vnt-remote --release --test performance throughput_matrix -- --ignored --exact --nocapture --test-threads=1
 ```
+
+`qsv_4k_bench` 要求 Windows 交互桌面、主显示器为 3840×2160 和硬件编码，输入是主显示器的真实 GPU 纹理。它会先排除 30 帧预热，再报告 600 帧的顺序提交吞吐、编码耗时及 transfer/transform/codec 分段分位；`AsyncDepth=1` 与生产编码器保持一致。该基准只回答编码器在当前低延迟单在途帧约束下能否达到目标，不代表整条采集、发送或显示链路的帧率。
 
 4K TCP / 混合模式各预热 5 秒、采样 60 秒，以 30 FPS / 8000 kbps 比较桥接吞吐；混合模式要求达到 TCP 的 90%。十次连接交替使用 4K 与 1080p 缩放，断开后等待驱动清理再采样内存，最终三次采样应回到预热后低点的 64 MiB 范围内。
 

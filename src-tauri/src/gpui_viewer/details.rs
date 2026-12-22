@@ -59,6 +59,11 @@ impl Viewer {
             "audio": telemetry.get("client://audio"),
             "input": stream_message("inputStats").map(|message| &message["stats"]),
         });
+        super::DIAGNOSTICS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(self.label.clone(), self.diagnostics.clone());
     }
 
     fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -256,12 +261,58 @@ impl Viewer {
             pair(&network["appliedFps"], &network["appliedBitrateKbps"]),
         );
         row(
+            "传输预算",
+            network["transportBudgetKbps"]
+                .as_u64()
+                .map(|kbps| format!("{kbps} kbps"))
+                .or_else(|| Some("暂无估计".into())),
+        );
+        row("预算年龄", ms(&network["transportBudgetAgeMs"]));
+        row("码率控制", text(&network["rateControlReason"]));
+        row(
+            "统计年龄",
+            network["clientReceivedAtUs"].as_u64().map(|received| {
+                format!(
+                    "{} ms",
+                    vnt_proto::transport::now_us().saturating_sub(received) / 1000
+                )
+            }),
+        );
+        row(
+            "编码 GPU 路径能力",
+            network["encoder"]["gpuTransform"].as_bool().map(|enabled| {
+                if enabled {
+                    "可用".into()
+                } else {
+                    "不可用".into()
+                }
+            }),
+        );
+        row(
+            "主机编码队列 / 丢弃",
+            network["encoder"]["inputQueueDepth"]
+                .as_u64()
+                .zip(network["encoder"]["inputDrops"].as_u64())
+                .map(|(depth, drops)| format!("{depth} 帧等待 / 本实例累计 {drops} 帧")),
+        );
+        row(
             "实际发送",
             pair(&network["serverFps"], &network["serverBitrateKbps"]),
         );
         row("提交帧率", Some(format!("{} fps", self.fps)));
         row("RTT", ms(&data["rttMs"]));
-        row("丢帧率", percent(&network["lossPermille"]));
+        row("完整帧丢失率", percent(&network["lossPermille"]));
+        row(
+            "帧反馈样本",
+            network["feedbackReceivedFrames"]
+                .as_u64()
+                .zip(network["feedbackLostFrames"].as_u64())
+                .zip(network["feedbackIntervalMs"].as_u64())
+                .zip(network["feedbackAgeMs"].as_u64())
+                .map(|(((received, lost), interval), age)| {
+                    format!("{received} 收 / {lost} 丢 · {interval} ms 窗口 · {age} ms 前")
+                }),
+        );
         row("抓屏耗时", ms(&network["captureMs"]));
         row("编码耗时", ms(&network["encodeMs"]));
         row("解码耗时", ms(&renderer["decodeMs"]));

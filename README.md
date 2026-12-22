@@ -127,3 +127,5 @@ Mac 需先点击远程画面，键盘操作才会发送到对方；部分系统�
 **更新应用**：Windows 安装版可在设置中检查、下载和安装更新，安装时会关闭远程窗口，并可能需要管理员授权。Windows 免安装版和 Mac 请从 [发布页](https://github.com/vnt-dev/vnt-remote/releases) 下载对应版本，彻底退出应用后替换程序。
 
 更多平台说明：[Windows 安装版与免安装版](docs/windows-service.md) · [macOS 使用说明](docs/macos.md)。
+
+面向自动化和 AI Agent 的本机 JSONL 控制面见：[Agent API](docs/agent-api.md)，可安装并调用的 Codex Skill 在 [`.agents/skills/vnt-remote-control/SKILL.md`](.agents/skills/vnt-remote-control/SKILL.md)。

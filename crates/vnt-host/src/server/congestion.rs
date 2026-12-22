@@ -13,7 +13,7 @@
 //!   满足一次；等待节流窗口时仍继续编码发送，由需要恢复的接收端等待 IDR。
 
 mod adaptive;
-pub use adaptive::{FeedbackInbox, SendCongestion};
+pub use adaptive::{FeedbackInbox, FeedbackSample, SendCongestion};
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

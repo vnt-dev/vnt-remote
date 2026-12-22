@@ -114,7 +114,6 @@ unsafe extern "C" {
         size: usize,
     ) -> u64;
     fn vnt_gpu_completed(display: *mut c_void, milliseconds: *mut f64) -> u64;
-    #[cfg(test)]
     fn vnt_gpu_validation_pixels(
         device: *mut c_void,
         frame: *const FrameInfo,
@@ -257,15 +256,17 @@ impl Gpu {
     pub(crate) fn validation_pixels(&self, frame: &Frame, viewport: Viewport) -> Result<Vec<u8>> {
         self.validation_cursor(frame, viewport, &Default::default())
     }
-    #[cfg(test)]
-    fn validation_cursor(
+    pub(crate) fn readback_rgba8(
         &self,
         frame: &Frame,
         viewport: Viewport,
         cursor: &crate::cursor::Overlay,
     ) -> Result<Vec<u8>> {
-        let mut pixels =
-            vec![0; viewport.window_width as usize * viewport.window_height as usize * 4];
+        let byte_len = (viewport.window_width as usize)
+            .checked_mul(viewport.window_height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("Frame preview dimensions overflow"))?;
+        let mut pixels = vec![0; byte_len];
         let mut message = [0; 512];
         if unsafe {
             vnt_gpu_validation_pixels(
@@ -283,6 +284,15 @@ impl Gpu {
             return Err(error(&message));
         }
         Ok(pixels)
+    }
+    #[cfg(test)]
+    fn validation_cursor(
+        &self,
+        frame: &Frame,
+        viewport: Viewport,
+        cursor: &crate::cursor::Overlay,
+    ) -> Result<Vec<u8>> {
+        self.readback_rgba8(frame, viewport, cursor)
     }
 }
 

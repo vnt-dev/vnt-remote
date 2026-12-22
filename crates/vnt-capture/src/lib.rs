@@ -426,27 +426,6 @@ fn open_windows_grabber(
 }
 
 #[cfg(windows)]
-fn next_windows_frame(
-    grabber: &mut ScreenGrabber,
-    monitor: &Monitor,
-    secure: bool,
-) -> std::io::Result<Option<Arc<NativeFrame>>> {
-    let frame = grabber.next_native_frame()?;
-    if frame.is_some() && grabber.cursor_embedded() {
-        // DXGI can return a bitmap that already includes the pointer. Switch
-        // before publishing those pixels so subscribers can choose their cursor.
-        let cursor_free = if secure {
-            &[CaptureType::Gdi][..]
-        } else {
-            &[CaptureType::Graphics, CaptureType::Gdi][..]
-        };
-        *grabber = open_windows_grabber(monitor, cursor_free).map_err(std::io::Error::other)?;
-        return grabber.next_native_frame();
-    }
-    Ok(frame)
-}
-
-#[cfg(windows)]
 fn capture_backends(secure: bool) -> &'static [CaptureType] {
     if secure {
         &[CaptureType::Dxgi, CaptureType::Gdi]
@@ -742,11 +721,7 @@ fn capture_loop(
         // 缓冲区按显示器当前尺寸分配（分辨率变化后自动扩容重试）
         let need = mw as usize * mh as usize * 4;
         #[cfg(windows)]
-        let native = next_windows_frame(
-            &mut grabber,
-            &monitor,
-            SECURE_DESKTOP.load(Ordering::Acquire),
-        );
+        let native = grabber.next_native_frame();
         #[cfg(target_os = "macos")]
         let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]

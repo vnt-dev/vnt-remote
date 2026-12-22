@@ -1210,6 +1210,12 @@ impl VideoEncoder for MfEncoder {
             quality_tiers: false,
         }
     }
+    fn input_queue_depth(&self) -> Option<u32> {
+        Some(self.queued.len() as u32)
+    }
+    fn dropped_input_frames(&self) -> Option<u64> {
+        Some(self.dropped_inputs)
+    }
     fn take_stream_restart(&mut self) -> bool {
         std::mem::take(&mut self.stream_restarted)
     }

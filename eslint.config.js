@@ -18,6 +18,17 @@ export default [
   ...ts.configs.recommended,
   ...vue.configs['flat/essential'],
   {
+    files: ['scripts/**/*.mjs', '.agents/skills/vnt-remote-control/scripts/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        Buffer: 'readonly',
+        URL: 'readonly',
+        console: 'readonly',
+        process: 'readonly',
+      },
+    },
+  },
+  {
     files: ['**/*.vue'],
     languageOptions: { parserOptions: { parser: ts.parser, extraFileExtensions: ['.vue'] } },
     rules: {

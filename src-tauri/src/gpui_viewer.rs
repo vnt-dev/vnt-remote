@@ -29,6 +29,7 @@ use vnt_render::{
 
 type Telemetry = Arc<Mutex<HashMap<String, Value>>>;
 static TELEMETRY: OnceLock<Mutex<HashMap<String, Telemetry>>> = OnceLock::new();
+static DIAGNOSTICS: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
 static VISIBILITY: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
 pub(crate) fn visibility() -> HashMap<String, bool> {
@@ -49,6 +50,12 @@ pub(crate) fn event(label: &str, event: &str, value: &Value) {
             .unwrap()
             .insert(event.to_owned(), value.clone());
     }
+}
+
+pub(crate) fn diagnostics_snapshot(label: &str) -> Option<Value> {
+    DIAGNOSTICS
+        .get()
+        .and_then(|map| map.lock().unwrap().get(label).cloned())
 }
 
 struct Open {
@@ -126,6 +133,10 @@ fn create(
                 traffic_light_position: None,
             }),
             window_min_size: Some(size(px(800.), px(520.))),
+            #[cfg(target_os = "macos")]
+            inactive_frame_interval: None,
+            #[cfg(target_os = "macos")]
+            low_power_frame_interval: None,
             ..Default::default()
         },
         move |window, cx| {
@@ -314,10 +325,12 @@ impl Viewer {
                 (None, None)
             }
         };
+        window.activate_window();
         let telemetry = detached
             .as_ref()
             .and_then(|screen| TELEMETRY.get()?.lock().unwrap().get(&screen.owner).cloned())
             .unwrap_or_default();
+        let minimized = native.as_ref().is_none_or(NativeWindow::minimized);
         TELEMETRY
             .get_or_init(Default::default)
             .lock()
@@ -327,7 +340,7 @@ impl Viewer {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .insert(label.clone(), false);
+            .insert(label.clone(), minimized);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.observe_window_activation(window, |view, window, cx| {
@@ -437,7 +450,7 @@ impl Viewer {
             latest: None,
             fps: 0,
             previous_submitted: 0,
-            minimized: false,
+            minimized,
         }
     }
 
@@ -486,6 +499,9 @@ impl Viewer {
         match result {
             Ok(info) => {
                 let state = self.app.state::<AppState>();
+                if let Some(connection) = state.client.lock().unwrap().get_mut(&self.label) {
+                    connection.error = None;
+                }
                 let video = self
                     .connection(&state.client.lock().unwrap())
                     .and_then(|connection| connection.video.clone());
@@ -511,7 +527,13 @@ impl Viewer {
                 self.info = Some(info);
                 self.error = None;
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                let state = self.app.state::<AppState>();
+                if let Some(connection) = state.client.lock().unwrap().get_mut(&self.label) {
+                    connection.fail(connection.generation(), error.clone());
+                }
+                self.error = Some(error);
+            }
         }
     }
 
@@ -675,7 +697,7 @@ impl Viewer {
             changed |= self.details;
         }
         drop(render);
-        if self.details && seconds >= 0.5 {
+        if seconds >= 0.5 {
             self.sample_diagnostics();
         }
         changed
@@ -942,6 +964,9 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         self.release();
         if let Some(map) = TELEMETRY.get() {
+            map.lock().unwrap().remove(&self.label);
+        }
+        if let Some(map) = DIAGNOSTICS.get() {
             map.lock().unwrap().remove(&self.label);
         }
         if let Some(map) = VISIBILITY.get() {

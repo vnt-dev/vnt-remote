@@ -455,7 +455,7 @@ fn capture(
         }
         let captured_at = Instant::now();
         #[cfg(windows)]
-        let native = crate::next_windows_frame(&mut grabber, &monitor, secure);
+        let native = grabber.next_native_frame();
         #[cfg(target_os = "macos")]
         let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]

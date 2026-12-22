@@ -10,12 +10,14 @@ pub struct Connections {
     pub handle: Option<ClientHandle>,
     pub info: Option<crate::client::ClientSessionInfo>,
     pub video: Option<std::sync::Arc<crate::video::VideoSession>>,
+    pub error: Option<String>,
 }
 
 impl Connections {
     pub fn cancel(&mut self) {
         self.video = None;
         self.info = None;
+        self.error = None;
         self.generation = self.generation.wrapping_add(1);
         self.event_generation
             .store(self.generation, std::sync::atomic::Ordering::Release);
@@ -54,6 +56,13 @@ impl Connections {
     pub fn finish_pending(&mut self, generation: u64) {
         if self.is_current(generation) {
             self.pending = None;
+        }
+    }
+
+    pub fn fail(&mut self, generation: u64, error: String) {
+        if self.is_current(generation) {
+            self.pending = None;
+            self.error = Some(error);
         }
     }
 }

@@ -11,6 +11,8 @@
 
 #[cfg(all(feature = "installed", not(windows)))]
 compile_error!("installed edition is supported only on Windows");
+mod agent_api;
+mod agent_skill;
 pub mod bridge;
 pub mod client;
 pub mod clipboard;
@@ -20,7 +22,6 @@ pub mod connections;
 #[cfg(windows)]
 mod desktop;
 mod gpui_viewer;
-#[cfg(windows)]
 mod instance;
 #[cfg(windows)]
 mod keyboard;
@@ -129,12 +130,14 @@ impl AppState {
 
 pub fn run() {
     use tauri::Manager;
-    #[cfg(windows)]
     let instance = match instance::Instance::acquire(config::INSTALLED) {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
         Err(error) => {
+            #[cfg(windows)]
             desktop::show_error(&format!("检查程序运行状态失败：{error:#}"));
+            #[cfg(not(windows))]
+            eprintln!("检查程序运行状态失败：{error:#}");
             return;
         }
     };
@@ -209,6 +212,14 @@ pub fn run() {
                 client: Default::default(),
                 clipboard,
             });
+            match agent_api::AgentServer::start(app.handle().clone(), &app.path().app_data_dir()?) {
+                Ok(agent) => {
+                    app.manage(agent);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "无法启动本机 Agent 控制面");
+                }
+            }
             if !config::INSTALLED {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -237,9 +248,11 @@ pub fn run() {
             }
             tray::setup(app)?;
             visibility::start(app.handle().clone());
-            #[cfg(windows)]
             {
                 instance.listen(app.handle().clone());
+            }
+            #[cfg(windows)]
+            {
                 app.manage(instance);
             }
             #[cfg(windows)]
@@ -269,6 +282,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             video::video_capabilities,
             commands::app_edition,
+            commands::agent_skill_status,
             commands::computer_name,
             platform::platform_info,
             platform::request_platform_permission,
@@ -276,6 +290,7 @@ pub fn run() {
             commands::open_release_page,
             commands::get_config,
             commands::set_config,
+            commands::set_agent_skill_installed,
             commands::server_link_apply,
             commands::server_link_remove,
             commands::server_link_status,
@@ -305,6 +320,9 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 tauri::async_runtime::block_on(app.state::<AppState>().shutdown_all());
+                if let Some(agent) = app.try_state::<agent_api::AgentServer>() {
+                    tauri::async_runtime::block_on(agent.stop());
+                }
             }
         });
 }
