@@ -1,12 +1,10 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag, e.g. v0.1.0'
+        description: 'Finish the verified v0.3.0 draft'
         required: true
         type: string
 
@@ -14,185 +12,72 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-v0.3.0
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.release.outputs.release_id }}
-    env:
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
-      RELEASE_TARGET: ${{ vars.RELEASE_COMMITISH || github.event.repository.default_branch }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - name: Validate release version
-        run: node scripts/prepare-release.mjs --version-only
-      - name: Create shared draft release
-        id: release
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
-            gh repo view "$RELEASE_REPOSITORY" >/dev/null
-            options=()
-            # A separate distribution repository can create its own tag on RELEASE_TARGET.
-            if [[ "${RELEASE_REPOSITORY,,}" == "${GITHUB_REPOSITORY,,}" ]]; then options+=(--verify-tag); fi
-            if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then options+=(--prerelease --latest=false); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装包，macOS 14+ Apple Silicon 提供 DMG，Ubuntu 24.04 x64 提供 DEB。三端均提供 C SDK 和 C++ 示例。Windows 与 macOS 可在应用内检查并安装签名更新，Ubuntu 使用 DEB 更新。'
-          fi
-          echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
-  windows:
-    needs: prepare
-    runs-on: windows-latest
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      VNT_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      VNT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: make nasm pkgconf diffutils
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Locate MSYS2 build tools
-        shell: msys2 {0}
-        run: |
-          echo "VNT_MSYS2=$(cygpath -m /)" >> "$GITHUB_ENV"
-          echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
-      - name: Build MSVC native decoder SDK
-        run: python scripts/build-video-deps.py
-      - run: npm ci
-      - name: Validate release version
-        run: node scripts/prepare-release.mjs
-      - name: Validate release repository access
-        shell: pwsh
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          if ($env:RELEASE_REPOSITORY -ne '${{ github.repository }}' -and !$env:RELEASE_TOKEN) {
-            throw 'Publishing to another repository requires a RELEASE_TOKEN secret with contents write access to that repository.'
-          }
-      - name: Ensure Inno Setup compiler is available
-        shell: pwsh
-        run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          if (!(Test-Path -LiteralPath $iscc)) {
-            choco install innosetup --version=6.4.3 --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Build Inno Setup installer
-        run: npm run build:installed
-      - run: python scripts/package-sdk.py
-      - name: Sign and upload Windows installer
-        shell: pwsh
-        run: |
-          $installPackages = @(Get-ChildItem -LiteralPath target/release/bundle/inno -Filter '*-windows-x64-setup.exe')
-          if ($installPackages.Count -ne 1) { throw 'Expected one Inno Setup installer' }
-          cargo run --locked --manifest-path tools/update-signer/Cargo.toml -- $installPackages[0].FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path "$($installPackages[0].FullName).sig")) { throw 'Minisign updater signature was not created' }
-          $sdk = Get-Item target/release/bundle/sdk/*-windows-x64-sdk.zip
-          gh release upload $env:RELEASE_TAG $sdk.FullName $installPackages[0].FullName "$($installPackages[0].FullName).sig" --repo $env:RELEASE_REPOSITORY --clobber
-
   macos:
-    needs: prepare
-    runs-on: macos-26
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      VNT_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      VNT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - run: test "$(uname -m)" = arm64
-      - run: brew install nasm pkg-config
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: python3 scripts/build-video-deps.py
-      - run: npm ci
-      - name: Validate release version
-        run: node scripts/prepare-release.mjs
-      - run: npm run build:macos-dmg
-      - run: python3 scripts/package-sdk.py
-      - name: Upload macOS DMG and updater archive
-        run: |
-          archives=(target/release/bundle/updater/*-macos-arm64.app.tar.gz)
-          if [[ ${#archives[@]} -ne 1 ]]; then echo 'Expected one macOS updater archive' >&2; exit 1; fi
-          gh release upload "$RELEASE_TAG" \
-            target/release/bundle/sdk/*-macos-arm64-sdk.tar.gz \
-            target/release/bundle/dmg/*-macos-arm64.dmg \
-            "${archives[0]}" "${archives[0]}.sig" \
-            --repo "$RELEASE_REPOSITORY" --clobber
-
-  linux:
-    needs: prepare
+    if: github.repository == 'vnt-dev/vnt-remote' && github.ref == 'refs/heads/codex/v0.3.0-macos-package' && inputs.tag == 'v0.3.0'
     runs-on: ubuntu-24.04
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
+      RELEASE_TAG: v0.3.0
+      RELEASE_REPOSITORY: vnt-dev/vnt-remote
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: de83376f0b788ab0e9d982fad5eca5efbf7393cd
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux desktop dependencies
+      - name: Verify the tag, draft and all eight build outputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake libclang-dev protobuf-compiler dpkg-dev \
-            libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libsecret-1-dev \
-            clang libva-dev libdrm-dev libegl-dev libgl-dev libffmpeg-nvenc-dev \
-            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxtst-dev libx11-dev \
-            libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
-      - run: bash scripts/package-linux.sh
-      - name: Upload Ubuntu installer and SDK
+          set -euo pipefail
+          node scripts/prepare-release.mjs --version-only
+          repo="repos/$RELEASE_REPOSITORY"
+          test "$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = fd1edd505865e41007e833f7b31c6ef43f637f46
+          test "$(gh api "$repo/git/tags/fd1edd505865e41007e833f7b31c6ef43f637f46" --jq .object.sha)" = "$(git rev-parse HEAD)"
+          gh api "$repo/releases/500728277" | jq -e --arg sha "$(git rev-parse HEAD)" '
+            .draft and (.prerelease | not) and .tag_name == "v0.3.0" and .target_commitish == $sha'
+          gh release download "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --dir target/verified
+          cd target/verified
+          sha256sum --strict --check <<'SHA256'
+          22657f22af037b040cc7e2f5166c28dacd221b9bace7c2c51e71c741182dcc17  vnt-remote-0.3.0-linux-x64-sdk.tar.gz
+          d2f0b32008e3aefef142eee3aee39ffa15120336bf1caa231fafa1bd8b033531  vnt-remote-0.3.0-linux-x64.deb
+          d23daf7c67386fa983b36446ff279bcfd7ef467203a550b0e2d1acc70a79f7c4  vnt-remote-0.3.0-macos-arm64-sdk.tar.gz
+          9a2f1bec7e807707e3ae2e9f43018d9237d09bc4c00447ff7a6ce33409ff21b3  vnt-remote-0.3.0-macos-arm64.app.tar.gz
+          f83129e64cb4fde365dd527586f5b31c48b4e78737d3615b322d5424d11e6fc0  vnt-remote-0.3.0-macos-arm64.dmg
+          150b9e6dfc519e61f31a75852981834df9dcb29767e4b1ec1a27aa410bc6071e  vnt-remote-0.3.0-windows-x64-sdk.zip
+          e84d66b72414e0e5c1a5bfa68263912fdf5ec101e4563b03cb0ac8100cb62b98  vnt-remote-0.3.0-windows-x64-setup.exe
+          ef6afcea43500889eff1b280e913061079618f42b433588b6c925830d886bf41  vnt-remote-0.3.0-windows-x64-setup.exe.sig
+          SHA256
+      - name: Build the update signer from the release commit
+        run: cargo build --locked --manifest-path tools/update-signer/Cargo.toml --target-dir target/signer
+      - name: Sign the verified Apple Silicon update
+        env:
+          VNT_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          VNT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: target/signer/debug/vnt-update-signer target/verified/vnt-remote-0.3.0-macos-arm64.app.tar.gz
+      - name: Upload the macOS updater signature to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$RELEASE_TAG" target/release/bundle/deb/*-linux-x64.deb \
-            target/release/bundle/sdk/*-linux-x64-sdk.tar.gz --repo "$RELEASE_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" target/verified/vnt-remote-0.3.0-macos-arm64.app.tar.gz.sig \
+            --repo "$RELEASE_REPOSITORY" --clobber
 
   release-notes:
-    needs: [windows, macos, linux]
+    needs: macos
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
+      RELEASE_REPOSITORY: vnt-dev/vnt-remote
       ANDROID_RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY || 'vnt-dev/vnt-remote-app' }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: de83376f0b788ab0e9d982fad5eca5efbf7393cd
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 24
