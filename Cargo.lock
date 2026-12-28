@@ -7770,7 +7770,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vnt-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "android_logger",
  "bytes",
@@ -7790,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-audio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cc",
  "cmake",
@@ -7808,7 +7808,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "log",
@@ -7824,7 +7824,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -7841,7 +7841,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-clip"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -7860,7 +7860,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-codec"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cc",
  "env_logger",
@@ -7933,7 +7933,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -7948,7 +7948,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7984,7 +7984,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-input"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "log",
@@ -7997,7 +7997,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-link"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8015,7 +8015,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-linux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8031,7 +8031,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-macos"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cc",
  "serde",
@@ -8040,7 +8040,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-net"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "bytes",
@@ -8064,7 +8064,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "hmac 0.12.1",
@@ -8078,7 +8078,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-regions"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lz4_flex",
  "rayon",
@@ -8086,7 +8086,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-remote"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8142,7 +8142,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-render"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -8166,7 +8166,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-sdk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,7 +1,7 @@
 {
   "name": "vnt-remote",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "cargo run --locked -p vnt-remote",
