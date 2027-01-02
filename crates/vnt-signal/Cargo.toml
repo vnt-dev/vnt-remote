@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vnt-crash.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tokio.workspace = true
 futures-util = { workspace = true, features = ["sink"] }

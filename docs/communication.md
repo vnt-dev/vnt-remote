@@ -30,6 +30,13 @@ Clipboard image chunks wait for `ClipboardImageReady`, emitted after the receivi
 clipboard actor creates its assembly. Image IDs and file-connection generations
 reject stale confirmations. File replies bypass disk processing queues.
 
+Finder drops target one controller connection. When both peers negotiate
+CAP_FILES and CAP_FILE_PASTE, the screen-scoped ClipboardPaste carries the
+file manifest in field 3 with empty text. The host publishes the files before
+invoking its local paste shortcut. ClipboardPasteResult acknowledges that
+action. The file protocol reports completion separately. Peers with only
+CAP_FILES receive a regular ClipboardOffer for manual paste.
+
 QUIC uses separate reliable control/file streams and media DATAGRAMs. VNT uses
 its reliable application channels and media datagrams. Both follow the same
 application session ownership and recovery rules; neither uses native UDP binding.
@@ -76,7 +83,7 @@ Old input and physical socket queues are never replayed.
 
 If the file socket itself fails, cancel file/image operations and wake waiters,
 but keep text/metadata synchronization enabled. Rebinding republishes the current
-file offer and restarts the current image; files require a new paste. A failed
+copied file offer and restarts the current image. A drop requires a fresh gesture. A failed
 media socket drops old generations and playback state and restarts from current
 configuration plus a keyframe. Healthy auxiliary sockets survive control recovery.
 A broken auxiliary socket waits for control recovery before requesting a new grant,

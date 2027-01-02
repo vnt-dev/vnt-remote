@@ -102,6 +102,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Build Inno Setup installer
+        env:
+          VNT_SENTRY_DSN: ${{ vars.VNT_SENTRY_DSN }}
         run: npm run build:installed
       - run: python scripts/package-sdk.py
       - name: Sign and upload Windows installer
@@ -144,6 +146,8 @@ jobs:
       - name: Validate release version
         run: node scripts/prepare-release.mjs
       - run: npm run build:macos-dmg
+        env:
+          VNT_SENTRY_DSN: ${{ vars.VNT_SENTRY_DSN }}
       - run: python3 scripts/package-sdk.py
       - name: Upload macOS DMG and updater archive
         run: |
@@ -176,6 +180,8 @@ jobs:
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxtst-dev libx11-dev \
             libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
       - run: bash scripts/package-linux.sh
+        env:
+          VNT_SENTRY_DSN: ${{ vars.VNT_SENTRY_DSN }}
       - name: Upload Ubuntu installer and SDK
         run: |
           gh release upload "$RELEASE_TAG" target/release/bundle/deb/*-linux-x64.deb \

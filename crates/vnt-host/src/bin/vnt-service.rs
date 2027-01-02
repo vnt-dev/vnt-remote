@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[cfg(windows)]
-fn main() {
+fn main() -> std::process::ExitCode {
+    let _sentry = vnt_crash::init(env!("CARGO_BIN_NAME"));
     if let Err(e) = run() {
         tracing::error!("{e:#}");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 #[cfg(not(windows))]
 fn main() {

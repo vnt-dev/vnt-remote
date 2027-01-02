@@ -1,7 +1,7 @@
 {
   "name": "vnt-web",
   "private": true,
-  "version": "0.4.1",
+  "version": "0.4.2",
   "type": "module",
   "scripts": {
     "wasm": "cargo build --manifest-path ../Cargo.toml --locked -p vnt-keymap --release --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir src/generated ../target/wasm32-unknown-unknown/release/vnt_keymap.wasm",

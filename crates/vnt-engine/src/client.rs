@@ -73,6 +73,9 @@ impl vnt_client::clipboard::ClipboardRegistration for Registration {
     fn key(&self) -> u64 {
         self.0.key()
     }
+    fn is_enabled(&self) -> bool {
+        self.0.is_enabled()
+    }
 }
 impl vnt_client::clipboard::ClipboardService for DesktopClipboard {
     fn capabilities(&self) -> u32 {

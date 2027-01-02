@@ -76,6 +76,15 @@ fn new_profile() -> LinkConfig {
     }
 }
 
+fn main_window_options(icon: &Bitmap) -> Options {
+    Options::new("VNT Remote")
+        .size(1080, 740)
+        .min_size(860, 600)
+        .centered()
+        .app_id(crate::APP_ID)
+        .icon(icon.clone())
+}
+
 pub(super) fn run(
     app: AppHandle,
     inbox: Receiver<UiEvent>,
@@ -84,12 +93,6 @@ pub(super) fn run(
 ) -> anyhow::Result<()> {
     let icon = Bitmap::from_png(include_bytes!("../icons/64x64.png"))
         .map_err(|e| anyhow::anyhow!("加载图标失败 {e}"))?;
-    let options = Options::new("VNT Remote")
-        .size(1080, 740)
-        .min_size(860, 600)
-        .centered()
-        .app_id(crate::APP_ID)
-        .icon(icon.clone());
     let store = preferences::Store::new(data);
     let (prefs, writable, message) = match store.load() {
         Ok(p) => (p, true, error.unwrap_or_default()),
@@ -136,7 +139,7 @@ pub(super) fn run(
     };
     let updater = crate::updates::Updater::start(app.clone(), prefs.automatic_updates);
     let result = cpui::run(
-        options,
+        main_window_options(&icon),
         Desktop {
             app,
             inbox,
@@ -183,10 +186,14 @@ fn refresh_audio(app: AppHandle) {
 
 impl App for Desktop {
     fn close_requested(&mut self, _: Window) -> bool {
-        if self.tray.is_some() {
-            self.app.post(UiEvent::Hide);
-        } else {
+        if self.tray.is_none() {
             self.app.quit();
+        } else if cfg!(target_os = "macos") {
+            // CPUI also asks here for Dock Quit and Cmd+Q. Accept both: a normal
+            // close removes only the window and our update keeps the tray alive.
+            return true;
+        } else {
+            self.app.post(UiEvent::Hide);
         }
         false
     }
@@ -220,8 +227,12 @@ impl App for Desktop {
         while let Ok(event) = self.inbox.try_recv() {
             match event {
                 UiEvent::Show => {
-                    control.show_window(Window::MAIN);
-                    control.focus_window(Window::MAIN);
+                    if control.windows().contains(&Window::MAIN) {
+                        control.show_window(Window::MAIN);
+                        control.focus_window(Window::MAIN);
+                    } else {
+                        control.open_window(Window::MAIN, main_window_options(&self.icon));
+                    }
                 }
                 UiEvent::Hide => control.hide_window(Window::MAIN),
                 UiEvent::Exit => {

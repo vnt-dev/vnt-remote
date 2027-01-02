@@ -299,7 +299,7 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
     }
 }
 
-// A provider owns its Rust context until pasteboard use and background reads end.
+// The Rust context owns the temporary files referenced by the published URLs.
 @interface VNTFileProvider : NSObject <NSPasteboardItemDataProvider>
 @property (assign) void *context;
 @property (assign) char *(*fetch)(void *);
@@ -307,16 +307,24 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
 @property (assign) bool (*valid)(void *);
 @property (assign) void (*destroy)(void *);
 @property NSArray<NSPasteboardItem *> *items;
-@property BOOL finished;
-- (void)checkValidity;
+@property NSPasteboard *board;
+@property NSInteger changeCount;
+- (BOOL)checkValidity;
 @end
 @implementation VNTFileProvider
 - (void)dealloc { if (_destroy) _destroy(_context); }
-- (void)checkValidity {
-    if (self.finished) return;
-    if (!self.valid(self.context)) { self.items = nil; self.finished=YES; return; }
-    __weak VNTFileProvider *weakSelf=self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf checkValidity]; });
+- (BOOL)checkValidity {
+    if (!self.valid(self.context) || self.board.changeCount != self.changeCount) {
+        self.items = nil;
+        self.board = nil;
+        return NO;
+    }
+    // AppKit can release the provider as soon as the last URL is supplied.
+    // Keep its cache alive until the pasteboard changes or the offer is revoked.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self checkValidity];
+    });
+    return YES;
 }
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     if (![type isEqualToString:NSPasteboardTypeFileURL] || !self.valid(self.context)) return;
@@ -351,7 +359,7 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
         [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
     }
 }
-- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard { self.finished=YES; self.items = nil; }
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard { self.items = nil; }
 @end
 bool vnt_clipboard_files(const char *board, const char *names, uint32_t sequence, void *context,
                         char *(*fetch)(void *), void (*release_string)(char *), bool (*valid)(void *), void (*destroy)(void *)) {
@@ -373,11 +381,13 @@ bool vnt_clipboard_files(const char *board, const char *names, uint32_t sequence
         }
         if (p.changeCount != sequence || !valid(context)) return false;
         provider.items = items;
-        [p clearContents];
-        BOOL written = [p writeObjects:items];
-        if (!written) provider.items = nil;
-        else [provider checkValidity];
-        return written;
+        provider.board = p;
+        provider.changeCount = [p clearContents];
+        if (![p writeObjects:items]) {
+            provider.items = nil;
+            return false;
+        }
+        return [provider checkValidity];
     }
 }
 char *vnt_choose_folder(void) {

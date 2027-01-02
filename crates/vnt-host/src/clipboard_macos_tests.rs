@@ -11,12 +11,19 @@ impl Drop for Link {
     }
 }
 fn connect(a: &Arc<ClipboardService>, b: &Arc<ClipboardService>) -> Link {
+    connect_with_capabilities(a, b, vnt_proto::platform_capabilities())
+}
+fn connect_with_capabilities(
+    a: &Arc<ClipboardService>,
+    b: &Arc<ClipboardService>,
+    capabilities: u32,
+) -> Link {
     let endpoint = |service: &Arc<ClipboardService>| {
         let (control_tx, control) = mpsc::channel(128);
         let (file_tx, files) = mpsc::channel(OUT_QUEUE);
         let (input, in_rx) = mpsc::channel(INBOUND_QUEUE);
         let registration = service.register(SessionSpec {
-            capabilities: vnt_proto::platform_capabilities(),
+            capabilities,
             session_id: 1,
             control_tx,
             file_tx,
@@ -126,4 +133,102 @@ async fn disabling_or_disconnecting_invalidates_pending_save() {
     assert!(b.save_files(key, info.offer_id, dir.path()).is_err());
     drop(link);
     assert!(b.file_offer(key).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finder_drop_pastes_only_in_the_selected_connection_and_streams_the_files() {
+    let source = ClipboardService::with_writer(Arc::new(|_, _| {}));
+    let target = ClipboardService::with_writer(Arc::new(|_, _| {}));
+    let other = ClipboardService::with_writer(Arc::new(|_, _| {}));
+    let link = connect(&source, &target);
+    let second = connect(&source, &other);
+    let key = link.registrations[0].key();
+    let other_key = second.registrations[1].key();
+    target.allow_remote_paste(link.registrations[1].key());
+    let (tx, mut pasted) = mpsc::unbounded_channel();
+    *target.inner.file_paste_writer.lock().unwrap() =
+        Some(Arc::new(move |manifest, provider, valid| {
+            assert!(valid());
+            let files = vnt_clip::files::CachedFiles::new(manifest, provider).paste()?;
+            tx.send(files).unwrap();
+            Ok(())
+        }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    std::fs::write(&original, b"clipboard").unwrap();
+    source.offer_paths(&[original]).unwrap();
+    let previous = offer(&other, other_key).await;
+    let root = dir.path().join("目录 1");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("empty"), []).unwrap();
+    let data = dir.path().join("报告.bin");
+    let bytes: Vec<u8> = (0..90_000).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&data, &bytes).unwrap();
+
+    let prepared = source.prepare_file_drop(key, &[root, data]).unwrap();
+    let entry = prepared.entry.clone();
+    let request = prepared
+        .send(|connection, files| {
+            assert_eq!(connection, key);
+            entry.control(ControlMessage::ClipboardPaste(pb::ClipboardPaste {
+                request_id: 1,
+                files: Some(files),
+                ..Default::default()
+            }))?;
+            Ok(1)
+        })
+        .unwrap();
+    assert_eq!(request, Some(1));
+    let saved = tokio::time::timeout(Duration::from_secs(5), pasted.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.paths.len(), 2);
+    let parent = saved.paths[0].parent().unwrap();
+    assert_eq!(std::fs::read(parent.join("报告.bin")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(parent.join("目录 1/empty"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        other.file_offer(other_key).unwrap().offer_id,
+        previous.offer_id
+    );
+    assert!(pasted.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn drop_is_cancelled_on_channel_changes_and_older_hosts_only_get_a_manifest() {
+    let source = ClipboardService::with_writer(Arc::new(|_, _| {}));
+    let target = ClipboardService::with_writer(Arc::new(|_, _| {}));
+    let link =
+        connect_with_capabilities(&source, &target, vnt_proto::CAP_TEXT | vnt_proto::CAP_FILES);
+    let key = link.registrations[0].key();
+    let dir = tempfile::tempdir().unwrap();
+    let files = [dir.path().join("data")];
+    std::fs::write(&files[0], b"data").unwrap();
+    let pending = source.prepare_file_drop(key, &files).unwrap();
+    source.control_changed(key, false);
+    assert!(source.prepare_file_drop(key, &files).is_err());
+    source.control_changed(key, true);
+    assert!(pending.send(|_, _| unreachable!()).is_err());
+    source.set_session_enabled(key, false);
+    assert!(source.prepare_file_drop(key, &files).is_err());
+    source.set_session_enabled(key, true);
+    let pending = source.prepare_file_drop(key, &files).unwrap();
+    assert_eq!(pending.send(|_, _| unreachable!()).unwrap(), None);
+    assert_eq!(
+        offer(&target, link.registrations[1].key()).await.name,
+        "data"
+    );
+    let pending = source.prepare_file_drop(key, &files).unwrap();
+    source.transport_changed(key, false);
+    source.transport_changed(key, true);
+    assert!(pending.send(|_, _| unreachable!()).is_err());
+    let pending = source.prepare_file_drop(key, &files).unwrap();
+    drop(link);
+    assert!(pending.send(|_, _| unreachable!()).is_err());
 }

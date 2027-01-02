@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc, Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vnt_input::{InputError, InputInjector, InputResult, MouseButton};
 use windows::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
 
@@ -66,8 +66,13 @@ impl NativeHeld {
             .retain(|&b| input.mouse_button(b, false).is_err());
     }
 }
+// The dispatcher waits off the network thread. Allow a delayed SendInput
+// acknowledgement within the input lease before restarting the shared agent.
+const INPUT_TIMEOUT: Duration = Duration::from_millis(vnt_proto::input::LEASE_MS);
+
 struct Request {
     generation: u64,
+    queued: Instant,
     event: Event,
     reply: mpsc::SyncSender<InputResult<()>>,
 }
@@ -206,6 +211,8 @@ impl DesktopInjector {
                         || native::desktop_name().ok().as_ref() != snapshot.desktop.as_ref()
                     {
                         Err(InputError::Os("桌面已变化，丢弃过期输入".into()))
+                    } else if request.queued.elapsed() >= INPUT_TIMEOUT {
+                        Err(InputError::Os("输入请求已过期".into()))
                     } else if let Some(input) = &injector {
                         match request.event {
                             Event::Move(x, y) => input.mouse_move(x, y),
@@ -317,23 +324,31 @@ impl DesktopInjector {
         let request = Request {
             event,
             reply,
+            queued: Instant::now(),
             generation: self
                 .ticket
                 .as_ref()
                 .map_or(0, |t| t.load(Ordering::Acquire)),
         };
-        if self.ticket.is_some() {
-            self.requests
-                .try_send(request)
-                .map_err(|_| InputError::Os("输入线程忙或已退出".into()))?;
-            result
-                .recv_timeout(Duration::from_millis(250))
-                .map_err(|_| {
-                    if let Some(recovery) = &self.recovery {
-                        recovery.request_restart();
-                    }
-                    InputError::Os("输入线程响应超时".into())
-                })?
+        if let Some(recovery) = &self.recovery {
+            match self.requests.try_send(request) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    return Err(InputError::Os("输入线程忙".into()));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    recovery.request_restart();
+                    return Err(InputError::Os("输入线程已退出".into()));
+                }
+            }
+            result.recv_timeout(INPUT_TIMEOUT).map_err(|error| {
+                recovery.request_restart();
+                let reason = match error {
+                    mpsc::RecvTimeoutError::Timeout => "输入线程响应超时",
+                    mpsc::RecvTimeoutError::Disconnected => "输入线程已退出",
+                };
+                InputError::Os(reason.into())
+            })?
         } else {
             self.requests
                 .send(request)
@@ -417,6 +432,33 @@ mod tests {
         assert!(input.key(30, false, true).is_err());
         assert_eq!(*calls.lock().unwrap(), ["move", "down", "up", "wheel"]);
     }
+    #[test]
+    fn delayed_input_ack_keeps_the_desktop_but_a_stuck_thread_requests_recovery() {
+        let desktop = vnt_capture::DesktopCapture::new(0, None);
+        let (requests, receive) = mpsc::sync_channel::<Request>(1);
+        let input = DesktopInjector {
+            ticket: Some(Arc::new(AtomicU64::new(1))),
+            recovery: Some(desktop.clone()),
+            requests,
+        };
+        let worker = std::thread::spawn(move || {
+            let request = receive.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(320));
+            request.reply.send(Ok(())).unwrap();
+            receive
+        });
+        input.wheel(0.0, 1.0).unwrap();
+        let stalled = worker.join().unwrap();
+        assert!(!desktop.restart_requested());
+        assert!(input.wheel(0.0, 2.0).is_err());
+        assert!(desktop.restart_requested());
+        assert!(matches!(
+            stalled.try_recv().unwrap().event,
+            Event::Wheel(0.0, 2.0)
+        ));
+        assert!(stalled.try_recv().is_err());
+    }
+
     #[test]
     fn initialization_failure_is_reported_to_the_session() {
         let result =

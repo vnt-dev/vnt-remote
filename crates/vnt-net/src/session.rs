@@ -201,7 +201,6 @@ pub(crate) struct Outgoing {
     local: Option<([mpsc::Sender<Delivery>; 3], TrafficCounters)>,
     lanes: [mpsc::Sender<Msg>; 3],
     tcp_media: Arc<AtomicBool>,
-    events: mpsc::Sender<Event>,
 }
 impl Outgoing {
     pub async fn send(&self, msg: Msg) -> io::Result<()> {
@@ -244,17 +243,8 @@ impl Outgoing {
         } else {
             lane(&msg, self.tcp_media.load(Ordering::Acquire))
         };
-        if destination == CONTROL {
-            return match self.lanes[CONTROL].try_send(msg) {
-                Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full(msg)) => self
-                    .events
-                    .send(Event::ControlPressure(msg))
-                    .await
-                    .map_err(|_| error("session ended")),
-                Err(_) => Err(error("session ended")),
-            };
-        }
+        // A full mailbox is local backpressure. Keep reliable input in order
+        // and let the wire writer detect a failed or stalled stream.
         self.lanes[destination]
             .send(msg)
             .await
@@ -278,7 +268,6 @@ pub fn local_pair() -> (SessionChannel, SessionChannel) {
         let (c, _) = mpsc::channel(1);
         let (f, _) = mpsc::channel(1);
         let (m, _) = mpsc::channel(1);
-        let (events, _) = mpsc::channel(1);
         let traffic = TrafficCounters::default();
         Endpoint {
             incoming: SessionReceiver {
@@ -289,7 +278,6 @@ pub fn local_pair() -> (SessionChannel, SessionChannel) {
                 local: Some((outgoing, traffic.clone())),
                 lanes: [c, f, m],
                 tcp_media: Arc::new(AtomicBool::new(true)),
-                events,
             },
             traffic,
         }
@@ -501,7 +489,6 @@ pub async fn connect_with(dialer: Dialer) -> io::Result<SessionChannel> {
 }
 
 enum Event {
-    ControlPressure(Msg),
     Answered(u32),
     Incoming {
         kind: usize,
@@ -598,7 +585,6 @@ fn start(
         local: None,
         lanes: senders.try_into().ok().unwrap(),
         tcp_media: tcp_media.clone(),
-        events: events.clone(),
     };
     let traffic = TrafficCounters::default();
     let now = Instant::now();
@@ -1415,10 +1401,15 @@ impl Supervisor {
                     return Err(error("通道重连超过 30 秒，会话已结束"));
                 }
             }
-            if self.links[CONTROL].is_some()
-                && now.duration_since(self.last_heartbeat) >= Duration::from_secs(2)
-            {
-                self.control(Msg::SessionPacket(packet(STATUS, CONTROL, self.id)))?;
+            if now.duration_since(self.last_heartbeat) >= Duration::from_secs(2) {
+                // Queued control traffic already gives the peer a liveness
+                // signal. An optional heartbeat must not displace it.
+                if let Some(link) = &self.links[CONTROL] {
+                    let heartbeat = Msg::SessionPacket(packet(STATUS, CONTROL, self.id));
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = link.tx.try_send(heartbeat) {
+                        self.down(CONTROL)?;
+                    }
+                }
                 self.last_heartbeat = now;
             }
             if self.address.is_some() {
@@ -1533,11 +1524,6 @@ impl Supervisor {
                         return Ok(());
                     },
                     event=events.recv()=>match event {
-                        Some(Event::ControlPressure(msg)) => {
-                            if self.id == 0 { return Err(error("initial handshake congested")); }
-                            self.down(CONTROL)?;
-                            if !matches!(&msg, Msg::SessionPacket(_)) { self.outgoing(msg, CONTROL).await?; }
-                        }
                         Some(Event::Answered(id)) => {
                             self.awaiting.remove(&id);
                             self.requests.retain(|m| !matches!(m, Msg::ClipboardRequest(r) if r.request_id == id));

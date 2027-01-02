@@ -10,6 +10,12 @@ const BITRATE_INTERVAL: Duration = Duration::from_secs(1);
 const HEALTHY_WINDOW: Duration = Duration::from_secs(5);
 // Even a very small budget must leave room for interaction and frame-gap feedback.
 const MIN_ACTIVE_FPS: u32 = 3;
+const SCROLL_HOLD: Duration = Duration::from_secs(1);
+const SMOOTH_SCROLL_FPS: u32 = 20;
+const SCROLL_FPS: u32 = 24;
+// At 2 Mbps this leaves room for 20 pictures/s. Below that, preserve detail
+// by reducing cadence again instead of demanding a fixed minimum frame rate.
+const SCROLL_PICTURE_KBITS: u32 = 100;
 #[cfg(any(windows, test))]
 const BUDGET_STALE_AFTER: Duration = Duration::from_secs(5);
 #[cfg(any(windows, test))]
@@ -41,6 +47,7 @@ struct InboxState {
     sequence: u64,
     received_at: Option<Instant>,
     latest: Option<(pb::LinkFeedback, Instant)>,
+    last_scroll: Option<Instant>,
 }
 #[derive(Default)]
 pub struct FeedbackInbox(
@@ -71,8 +78,18 @@ impl FeedbackInbox {
         state.latest = Some((report, now));
         true
     }
-    pub fn take(&self) -> Option<(pb::LinkFeedback, Instant)> {
-        self.0.lock().unwrap().latest.take()
+    pub fn on_scroll(&self, now: Instant) {
+        self.0.lock().unwrap().last_scroll = Some(now);
+    }
+    pub fn update(&self, controller: &mut SendCongestion, now: Instant) {
+        let mut state = self.0.lock().unwrap();
+        let last_scroll = state.last_scroll;
+        let report = state.latest.take();
+        drop(state);
+        controller.update_scroll(last_scroll, now);
+        if let Some((report, received_at)) = report {
+            controller.on_feedback(report, received_at);
+        }
     }
 }
 
@@ -80,6 +97,7 @@ impl FeedbackInbox {
 /// a persistent restriction that needs a healthy window to lift.
 pub struct SendCongestion {
     background: bool,
+    scrolling: bool,
     limits: Target,
     pressure_limit: u32,
     applied: Target,
@@ -90,6 +108,7 @@ pub struct SendCongestion {
     sequence: u64,
     last_feedback: Option<Instant>,
     latest_feedback: Option<(u32, u32, u32)>,
+    last_capture_tick: Option<Instant>,
     last_held_frame: Option<Instant>,
     #[cfg(any(windows, test))]
     last_budget_probe: Option<Instant>,
@@ -114,6 +133,7 @@ impl SendCongestion {
         };
         Self {
             background: false,
+            scrolling: false,
             limits,
             pressure_limit: limits.kbps,
             applied: limits,
@@ -124,6 +144,7 @@ impl SendCongestion {
             sequence: 0,
             last_feedback: None,
             latest_feedback: None,
+            last_capture_tick: None,
             last_held_frame: None,
             #[cfg(any(windows, test))]
             last_budget_probe: None,
@@ -157,10 +178,25 @@ impl SendCongestion {
                 .kbps
                 .min((self.limits.kbps * self.limits.fps.min(5) / self.limits.fps).max(100));
         } else {
+            let scaled = target.kbps * self.limits.fps;
+            if self.scrolling {
+                // Reuse the current encoder rate while its picture size can
+                // sustain smooth scrolling. Small QUIC fluctuations otherwise
+                // force repeated CBR resets (and large IDRs on QSV HEVC).
+                let sustainable = scaled / self.applied.encoder_kbps;
+                let rate = if (SMOOTH_SCROLL_FPS..=36).contains(&sustainable) {
+                    self.applied.encoder_kbps
+                } else {
+                    scaled / SCROLL_FPS
+                };
+                target.encoder_kbps = target.encoder_kbps.min(
+                    rate.max(SCROLL_PICTURE_KBITS * self.limits.fps)
+                        .max(target.kbps),
+                );
+            }
             // CBR allocates bits per frame using the original fps. Lowering its
             // target as well as skipping captures would pay for congestion twice.
-            target.fps = (target.kbps * self.limits.fps / target.encoder_kbps)
-                .max(MIN_ACTIVE_FPS.min(self.limits.fps));
+            target.fps = (scaled / target.encoder_kbps).max(MIN_ACTIVE_FPS.min(self.limits.fps));
         }
         target.encoder_kbps = target
             .encoder_kbps
@@ -177,6 +213,29 @@ impl SendCongestion {
             self.background = background;
             self.last_attempt = None;
         }
+    }
+    fn update_scroll(&mut self, last_scroll: Option<Instant>, now: Instant) {
+        let previous = self.last_capture_tick.replace(now);
+        self.scrolling = last_scroll.is_some_and(|wheel| {
+            if now.saturating_duration_since(wheel) < SCROLL_HOLD {
+                return true;
+            }
+            // Kinetic scrolling can outlast the last wheel event. A sudden
+            // return to full picture size mid-motion can cost a whole IDR.
+            // Keep the cheaper rate only while captures keep changing and
+            // the normal picture size would force the cadence back down.
+            let normal_fps =
+                self.budget.min(self.pressure_limit) * self.limits.fps / self.limits.encoder_kbps;
+            self.scrolling
+                && !self.background
+                && previous.is_some_and(|at| now.saturating_duration_since(at) < SCROLL_HOLD)
+                && self.last_held_frame.is_none_or(|held| held < wheel)
+                && self.applied.encoder_kbps < self.limits.encoder_kbps
+                && normal_fps < SMOOTH_SCROLL_FPS.min(self.limits.fps)
+        });
+    }
+    fn smooth_scroll(&self) -> bool {
+        self.scrolling && self.applied.fps >= SMOOTH_SCROLL_FPS
     }
     pub fn applied(&self) -> Target {
         self.applied
@@ -221,6 +280,12 @@ impl SendCongestion {
         let target = self.target();
         if target.encoder_rate() == self.applied.encoder_rate() {
             self.applied = target;
+        } else if self.scrolling && !self.background && target.kbps < self.applied.kbps {
+            // A rate cut can arrive during the encoder retry interval. Only
+            // submit pictures that fit at the still-active encoder rate.
+            let affordable = target.kbps * self.limits.fps / self.applied.encoder_kbps;
+            self.applied.kbps = target.kbps;
+            self.applied.fps = self.applied.fps.min(affordable.max(1));
         }
     }
     pub fn on_pressure(&mut self, now: Instant) {
@@ -273,7 +338,7 @@ impl SendCongestion {
         self.budget_peak = budget.video_peak_kbps.min(self.limits.kbps);
         if self.budget != previous && self.budget.min(previous) < self.pressure_limit {
             self.reason = if self.budget < previous {
-                "传输预算收缩，优先保留画质"
+                "传输预算收缩"
             } else {
                 "传输预算回升"
             };
@@ -399,7 +464,11 @@ impl SendCongestion {
             }
         } else {
             self.bad_streak = 0;
+            // Once scrolling is smooth, extra queueing is a reason to pause
+            // upward probes, never a reason to cut a healthy media stream.
+            let probing_into_delay = self.smooth_scroll() && delta.is_some_and(|d| d >= 20);
             if (unimpeded_idle || delivered)
+                && !probing_into_delay
                 && (media_healthy || delta.is_some_and(|d| d < 20))
                 && self
                     .last_local_pressure
@@ -438,9 +507,16 @@ impl SendCongestion {
         {
             return;
         }
+        // A 50% jump can reset the encoder just as the queue starts filling
+        // again. Probe one more picture per second during a smooth scroll.
+        let increment = if self.smooth_scroll() {
+            self.pressure_limit.div_ceil(self.applied.fps)
+        } else {
+            (self.pressure_limit / 2).max(500)
+        };
         self.pressure_limit = self
             .pressure_limit
-            .saturating_add((self.pressure_limit / 2).max(500))
+            .saturating_add(increment)
             .min(self.limits.kbps);
         self.last_recovery = Some(now);
         self.reason = "链路持续稳定，逐级恢复";
@@ -859,8 +935,10 @@ mod tests {
         invalid.interval_ms = 0;
         assert!(!inbox.publish(invalid, now + Duration::from_secs(1)));
         assert!(inbox.publish(report(3, 0, None), now + Duration::from_secs(1)));
-        assert_eq!(inbox.take().unwrap().0.sequence, 3);
-        assert!(inbox.take().is_none());
+        let mut controller = SendCongestion::new(8000, 60);
+        inbox.update(&mut controller, now + Duration::from_secs(1));
+        assert_eq!(controller.sequence, 3);
+        assert!(inbox.0.lock().unwrap().latest.is_none());
     }
     #[test]
     fn fec_reservation_is_not_compounded_and_visibility_never_increases_budget() {
@@ -977,6 +1055,116 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_trades_picture_size_for_cadence_only_in_the_foreground() {
+        let now = Instant::now();
+        let inbox = FeedbackInbox::default();
+        let mut c = SendCongestion::new(30_000, 60);
+        let mut budget = pb::TransportEstimate {
+            video_kbps: 3163,
+            video_full_rate_kbps: 22_929,
+            ..Default::default()
+        };
+        c.constrain_budget(budget, now);
+        let normal = c.target();
+        assert_eq!(normal.fps, 8);
+        c.applied_successfully(normal);
+
+        inbox.on_scroll(now);
+        inbox.update(&mut c, now);
+        let moving = c.target();
+        assert_eq!(moving.fps, 24);
+        assert_eq!(moving.kbps, normal.kbps);
+        assert!(moving.encoder_kbps * moving.fps <= moving.kbps * 60);
+        c.attempted(now);
+        c.applied_successfully(moving);
+
+        budget.video_kbps = 3000;
+        c.constrain_budget(budget, now);
+        c.apply_pacing();
+        assert_eq!(c.applied().encoder_rate(), moving.encoder_rate());
+        assert_eq!(c.applied().fps, 22);
+        assert!(!c.reconfigure_due(now + BITRATE_INTERVAL));
+
+        budget.video_kbps = 1200;
+        c.constrain_budget(budget, now);
+        c.apply_pacing();
+        assert_eq!(c.target().fps, 12);
+        assert!(c.applied().encoder_kbps * c.applied().fps <= 1200 * 60);
+        c.set_background(true);
+        assert_eq!(c.target().fps, 5);
+        c.set_background(false);
+
+        budget.video_kbps = normal.kbps;
+        c.constrain_budget(budget, now);
+        inbox.update(&mut c, now + SCROLL_HOLD);
+        assert_eq!(c.target(), normal);
+    }
+
+    #[test]
+    fn moving_scroll_tail_keeps_its_rate_until_idle_or_full_quality_is_affordable() {
+        let start = Instant::now();
+        let inbox = FeedbackInbox::default();
+        let mut c = SendCongestion::new(30_000, 60);
+        let mut budget = pb::TransportEstimate {
+            video_kbps: 3163,
+            video_full_rate_kbps: 22_929,
+            ..Default::default()
+        };
+        c.constrain_budget(budget, start);
+        let normal = c.target();
+        let scroll = |c: &mut SendCongestion, wheel: Instant| {
+            inbox.on_scroll(wheel);
+            inbox.update(c, wheel);
+            let moving = c.target();
+            assert_eq!(moving.fps, 24);
+            c.applied_successfully(moving);
+            for step in 1..=6 {
+                inbox.update(c, wheel + Duration::from_millis(250 * step));
+                assert_eq!(c.target(), moving);
+            }
+            wheel + Duration::from_millis(1600)
+        };
+
+        let idle = scroll(&mut c, start);
+        c.on_unchanged_frame(idle);
+        inbox.update(&mut c, idle);
+        assert_eq!(c.target(), normal);
+        c.applied_successfully(normal);
+
+        let recovered = scroll(&mut c, start + Duration::from_secs(2));
+        budget.video_kbps = 9000;
+        c.constrain_budget(budget, recovered);
+        inbox.update(&mut c, recovered);
+        assert_eq!(c.target().encoder_kbps, normal.encoder_kbps);
+    }
+
+    #[test]
+    fn smooth_scroll_probes_one_picture_at_a_time_and_waits_out_queueing() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(30_000, 60);
+        c.scrolling = true;
+        c.pressure_limit = 2640;
+        let budget = pb::TransportEstimate {
+            video_kbps: 8000,
+            video_full_rate_kbps: 22_929,
+            ..Default::default()
+        };
+        c.constrain_budget(budget, start);
+        c.applied_successfully(c.target());
+        let rate = c.applied().encoder_rate();
+        for second in 0..=12 {
+            let now = start + Duration::from_secs(second);
+            c.constrain_budget(budget, now);
+            let rtt = if second <= 5 { 65 } else { 130 };
+            c.on_feedback(report(second + 1, 0, Some(rtt)), now);
+            c.tick(now);
+            c.apply_pacing();
+            assert_eq!(c.applied().fps, if second < 5 { 24 } else { 25 });
+            assert_eq!(c.target().encoder_rate(), rate);
+        }
+    }
+
+    #[test]
     fn reduced_cadence_preserves_the_payload_ceiling_even_at_minimum_fps() {
         for fps in [1, 2, 3, 24, 30, 60, 144] {
             let mut c = SendCongestion::new(30_000, fps);
@@ -988,7 +1176,8 @@ mod tests {
                     },
                     Instant::now(),
                 );
-                for background in [false, true] {
+                for (background, scrolling) in [(false, false), (false, true), (true, true)] {
+                    c.scrolling = scrolling;
                     c.set_background(background);
                     let t = c.target();
                     assert!((1..=fps).contains(&t.fps));

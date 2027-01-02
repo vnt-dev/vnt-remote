@@ -300,26 +300,76 @@ impl ClientHandle {
         self.end.session_id
     }
 
+    pub fn clipboard_enabled(&self) -> bool {
+        !self.is_closed()
+            && self.display_caps
+                & (vnt_proto::CAP_TEXT | vnt_proto::CAP_IMAGE | vnt_proto::CAP_FILES)
+                != 0
+            && self.clipboard.as_ref().is_some_and(|c| c.is_enabled())
+    }
+
     /// One-shot, bounded request. Completion is emitted as client://paste; it is never retried.
     pub fn paste_text(&self, text: String) -> Result<u32, String> {
+        self.send_paste(
+            pb::ClipboardPaste {
+                text,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    pub fn paste_files(
+        &self,
+        clipboard_key: u64,
+        files: pb::ClipboardOffer,
+        target: ScreenInputTarget,
+    ) -> Result<u32, String> {
+        if self
+            .clipboard
+            .as_ref()
+            .is_none_or(|registration| registration.key() != clipboard_key)
+        {
+            return Err("剪贴板连接已变化，请重新拖入文件".into());
+        }
+        let required = vnt_proto::CAP_FILES | vnt_proto::CAP_FILE_PASTE;
+        if self.display_caps & required != required {
+            return Err("对端不支持自动粘贴文件".into());
+        }
+        self.send_paste(
+            pb::ClipboardPaste {
+                files: Some(files),
+                ..Default::default()
+            },
+            Some((target.stream_id, target.generation, target.revision)),
+        )
+    }
+
+    fn send_paste(
+        &self,
+        mut request: pb::ClipboardPaste,
+        route: Option<(u32, u32, u64)>,
+    ) -> Result<u32, String> {
         if self.is_closed()
             || !self.paste_allowed
+            || !self.clipboard_enabled()
             || !self.control_available()
             || !self.screen_input_enabled.load(Ordering::Acquire)
         {
             return Err("当前会话不能粘贴".into());
         }
-        if !vnt_proto::validation::valid_clipboard_text(&text) {
+        if !vnt_proto::validation::valid_clipboard_text(&request.text) {
             return Err("文本超过协议上限".into());
         }
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let request_id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| "粘贴请求编号耗尽")?;
+        request.request_id = request_id;
         let message = screens::input(
             &self.screens,
-            ControlMessage::ClipboardPaste(pb::ClipboardPaste { request_id, text }),
-            None,
+            ControlMessage::ClipboardPaste(request),
+            route,
         )
         .ok_or("当前屏幕不可用")?;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -892,7 +942,12 @@ async fn connect_transport(
         fps: welcome.fps,
         session_id: welcome.session_id,
         clipboard_connection_id: String::new(),
-        clipboard_enabled: params.clipboard_enabled && clipboard.is_enabled() && !welcome.view_only,
+        clipboard_enabled: params.clipboard_enabled
+            && clipboard.is_enabled()
+            && !welcome.view_only
+            && welcome.capabilities
+                & (vnt_proto::CAP_TEXT | vnt_proto::CAP_IMAGE | vnt_proto::CAP_FILES)
+                != 0,
         audio_enabled,
         audio_reason: audio_reason.clone(),
         view_only: welcome.view_only,
@@ -1524,9 +1579,7 @@ async fn connect_transport(
             input_reset,
             sas_allowed: welcome.host_edition == pb::HostEdition::Installed as i32
                 && !welcome.view_only,
-            paste_allowed: info.clipboard_enabled
-                && !info.view_only
-                && info.capabilities & vnt_proto::CAP_TEXT != 0,
+            paste_allowed: !info.view_only && info.capabilities & vnt_proto::CAP_TEXT != 0,
             paste_pending,
             clipboard: Some(clipboard_registration),
         },
@@ -1766,11 +1819,94 @@ mod disconnect_tests {
         fn key(&self) -> u64 {
             0
         }
+        fn is_enabled(&self) -> bool {
+            true
+        }
     }
     impl Drop for Registration {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[tokio::test]
+    async fn paste_uses_live_clipboard_policy_and_keeps_negotiated_permissions() {
+        struct SwitchableRegistration(Arc<AtomicBool>);
+        impl clipboard::ClipboardRegistration for SwitchableRegistration {
+            fn key(&self) -> u64 {
+                17
+            }
+            fn is_enabled(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let enabled = Arc::new(AtomicBool::new(false));
+        let bridge = bridge::native(Default::default(), Arc::new(Media));
+        let end = Arc::new(SessionEnd {
+            closed: AtomicBool::new(false),
+            local_close: AtomicBool::new(false),
+            control_available: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+            sink: Arc::new(NoopEventSink),
+            session_id: 1,
+            bridge_shutdown: bridge.shutdown_sender(),
+        });
+        let (control_tx, mut rx) = mpsc::channel(8);
+        let mut handle = ClientHandle {
+            keymap: Arc::new(std::sync::Mutex::new(
+                vnt_keymap::Config::default()
+                    .compile("windows", "windows")
+                    .unwrap(),
+            )),
+            remote_system: "windows",
+            display_caps: vnt_proto::CAP_TEXT,
+            visibility: Default::default(),
+            screens: Arc::new(std::sync::Mutex::new(pb::ScreensState {
+                revision: 5,
+                active_stream_id: 1,
+                screens: vec![pb::ScreenInfo {
+                    stream_id: 1,
+                    generation: 2,
+                    available: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            screen_input_enabled: Arc::new(AtomicBool::new(true)),
+            end,
+            tasks: Vec::new(),
+            bridge,
+            disconnect_writer: None,
+            control_tx,
+            input_reset: Default::default(),
+            sas_allowed: false,
+            paste_allowed: true,
+            paste_pending: Default::default(),
+            clipboard: Some(Box::new(SwitchableRegistration(enabled.clone()))),
+        };
+        assert!(!handle.clipboard_enabled());
+        assert!(handle.paste_text("not shared".into()).is_err());
+        assert!(rx.try_recv().is_err());
+        enabled.store(true, Ordering::Release);
+        assert!(handle.clipboard_enabled());
+        let request_id = handle.paste_text("中文 🦀".into()).unwrap();
+        let ControlMessage::ScreenPacket(packet) = rx.try_recv().unwrap() else {
+            panic!("paste must be bound to the current screen");
+        };
+        assert_eq!(
+            (packet.stream_id, packet.generation, packet.revision),
+            (1, 2, 5)
+        );
+        assert!(matches!(vnt_proto::screen::unwrap(&packet),
+            Some(ControlMessage::ClipboardPaste(request)) if request.request_id == request_id && request.text == "中文 🦀"));
+        enabled.store(false, Ordering::Release);
+        assert!(handle.paste_text("disabled again".into()).is_err());
+        assert!(rx.try_recv().is_err());
+        enabled.store(true, Ordering::Release);
+        // A runtime toggle cannot grant permissions omitted by the handshake.
+        handle.paste_allowed = false;
+        assert!(handle.paste_text("view only".into()).is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

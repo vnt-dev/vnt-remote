@@ -1483,8 +1483,18 @@ fn recording_writer() -> (TestWriter, WriteLog) {
 /// A disabled preference applies before either side can synchronize over the real connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clipboard_disabled_preference_blocks_both_directions_from_connection_start() {
+    clipboard_policy_from_connection_start(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_host_policy_is_advertised_and_cannot_be_enabled_by_the_controller() {
+    clipboard_policy_from_connection_start(false).await;
+}
+
+async fn clipboard_policy_from_connection_start(host_enabled: bool) {
     let (host_writer, host_writes) = recording_writer();
     let clipboard = vnt_remote_lib::clipboard::ClipboardService::with_writer(host_writer);
+    clipboard.set_enabled(host_enabled);
     let (client_writer, client_writes) = recording_writer();
     let client_clipboard = vnt_remote_lib::clipboard::ClipboardService::with_writer(client_writer);
     let server = server::start(
@@ -1546,7 +1556,10 @@ async fn clipboard_disabled_preference_blocks_both_directions_from_connection_st
     let key = info.clipboard_connection_id.parse().unwrap();
     assert!(!info.clipboard_enabled);
     assert!(!client_clipboard.session_enabled(key));
-    assert!(clipboard.is_enabled() && client_clipboard.is_enabled());
+    assert_eq!(clipboard.is_enabled(), host_enabled);
+    assert!(client_clipboard.is_enabled());
+    assert!(!client.clipboard_enabled());
+    assert!(client.paste_text("disabled at connect".into()).is_err());
 
     // No UI command has run: copying immediately after connect must be blocked both ways.
     clipboard.on_local_change(vnt_clip::ClipboardContent::Text("host-before-ui".into()));
@@ -1555,8 +1568,38 @@ async fn clipboard_disabled_preference_blocks_both_directions_from_connection_st
     assert!(host_writes.lock().unwrap().is_empty());
     assert!(client_writes.lock().unwrap().is_empty());
 
+    if !host_enabled {
+        assert_eq!(
+            info.capabilities
+                & (vnt_proto::CAP_TEXT
+                    | vnt_proto::CAP_IMAGE
+                    | vnt_proto::CAP_FILES
+                    | vnt_proto::CAP_FILE_PASTE),
+            0
+        );
+        // Neither the local switch nor a forged publication can grant host permission.
+        assert!(client_clipboard.set_session_enabled(key, true));
+        assert!(!client.clipboard_enabled());
+        client_clipboard.on_local_change(vnt_clip::ClipboardContent::Text("still blocked".into()));
+        client
+            .control_tx
+            .send(ControlMessage::ClipboardText(pb::ClipboardText {
+                text: "forged publication".into(),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(host_writes.lock().unwrap().is_empty());
+        assert!(client_writes.lock().unwrap().is_empty());
+        client.disconnect();
+        wait_for_session_count(&server, 0).await;
+        server.stop().await;
+        return;
+    }
+
     // Enabling the same session must restore both directions, proving the channel is live.
     assert!(client_clipboard.set_session_enabled(key, true));
+    assert!(client.clipboard_enabled());
     clipboard.on_local_change(vnt_clip::ClipboardContent::Text("host-enabled".into()));
     client_clipboard.on_local_change(vnt_clip::ClipboardContent::Text("client-enabled".into()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1839,6 +1882,16 @@ async fn view_only_session_blocks_clipboard_and_advertises_the_flag() {
     .await
     .unwrap();
     assert!(info.view_only, "观看模式必须随 Welcome 下发");
+    assert_eq!(
+        info.capabilities
+            & (vnt_proto::CAP_TEXT
+                | vnt_proto::CAP_IMAGE
+                | vnt_proto::CAP_FILES
+                | vnt_proto::CAP_FILE_PASTE),
+        0
+    );
+    assert!(!client.clipboard_enabled());
+    assert!(client.paste_text("view only".into()).is_err());
     assert!(
         server.active_sessions().iter().all(|s| s.view_only),
         "被控端会话信息也要标记观看模式"

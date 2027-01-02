@@ -35,6 +35,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPERATIONS: usize = 32;
 pub type PasteWriter =
     Arc<dyn Fn(String, vnt_clip::native::ImageValidity) -> Result<(), String> + Send + Sync>;
+type FilePasteWriter = Arc<
+    dyn Fn(
+            Arc<pb::ClipboardOffer>,
+            Arc<dyn FileProvider>,
+            vnt_clip::native::ImageValidity,
+        ) -> Result<(), String>
+        + Send
+        + Sync,
+>;
 type ClipboardWriter = Arc<dyn Fn(ClipboardContent, Vec<PathBuf>) + Send + Sync>;
 pub type NativePublisher = Arc<
     dyn Fn(Arc<pb::ClipboardOffer>, Arc<dyn FileProvider>, u32) -> Result<(), String> + Send + Sync,
@@ -74,6 +83,9 @@ pub struct ClipboardRegistration {
 impl ClipboardRegistration {
     pub fn key(&self) -> u64 {
         self.key
+    }
+    pub fn is_enabled(&self) -> bool {
+        self.service.is_enabled() && self.service.session_enabled(self.key)
     }
 }
 impl Drop for ClipboardRegistration {
@@ -126,6 +138,12 @@ impl Progress {
         }
     }
 }
+#[derive(Clone)]
+struct PublishedSource {
+    files: Arc<SourceOffer>,
+    from_drop: bool,
+}
+
 struct SessionEntry {
     remote_paste: AtomicBool,
     last_paste: AtomicU32,
@@ -143,7 +161,7 @@ struct SessionEntry {
     sink: Arc<dyn EventSink>,
     ids: Arc<AtomicU32>,
     requests: AtomicU32,
-    source_offer: Mutex<Option<Arc<SourceOffer>>>,
+    source_offer: Mutex<Option<PublishedSource>>,
     sources: Mutex<HashMap<u32, SourceTransfer>>,
     targets: Mutex<HashMap<u32, Weak<RemoteOperation>>>,
     pending: Mutex<HashMap<u32, Pending>>,
@@ -172,6 +190,19 @@ impl SessionEntry {
         self.enabled.load(Ordering::Acquire)
             && !self.closed.load(Ordering::Acquire)
             && !self.cancel.is_cancelled()
+    }
+    fn has_file_drop(&self) -> bool {
+        self.source_offer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|source| source.from_drop)
+    }
+    fn can_drop_files(&self, epoch: u64) -> bool {
+        self.active()
+            && self.control_online.load(Ordering::Acquire)
+            && self.file_online.load(Ordering::Acquire)
+            && self.paste_epoch.load(Ordering::Acquire) == epoch
     }
     fn control(&self, msg: ControlMessage) -> Result<(), String> {
         if !permits(&msg, self.capabilities) {
@@ -324,6 +355,7 @@ struct Inner {
     generation: AtomicU64,
     writer: ClipboardWriter,
     paste_writer: Mutex<Option<PasteWriter>>,
+    file_paste_writer: Mutex<Option<FilePasteWriter>>,
     publisher: NativePublisher,
     remote_current: Mutex<Option<Weak<RemoteOffer>>>,
 }
@@ -338,6 +370,59 @@ pub struct FileOfferInfo {
 pub struct ClipboardService {
     inner: Arc<Inner>,
 }
+
+pub struct PreparedFileDrop {
+    inner: Arc<Inner>,
+    entry: Arc<SessionEntry>,
+    epoch: u64,
+    generation: u64,
+    files: SourceOffer,
+}
+
+impl PreparedFileDrop {
+    /// A drop belongs only to the receiving window. Hold the source slot across
+    /// enqueue so an immediate START cannot observe the preceding offer.
+    pub fn send(
+        self,
+        paste: impl FnOnce(u64, pb::ClipboardOffer) -> Result<u32, String>,
+    ) -> Result<Option<u32>, String> {
+        let _guard = self
+            .inner
+            .publication
+            .lock()
+            .map_err(|_| "剪贴板状态异常，请重新启动应用".to_owned())?;
+        let mut source = self
+            .entry
+            .source_offer
+            .lock()
+            .map_err(|_| "剪贴板状态异常，请重新启动应用".to_owned())?;
+        if !self.inner.enabled.load(Ordering::Acquire)
+            || self.inner.generation.load(Ordering::Acquire) != self.generation
+            || !self.entry.can_drop_files(self.epoch)
+            || source
+                .as_ref()
+                .is_some_and(|s| s.files.manifest.offer_id > self.files.manifest.offer_id)
+        {
+            return Err("连接或剪贴板已变化，请重新拖入文件".into());
+        }
+        let manifest = self.files.manifest.clone();
+        let request_id = if self.entry.capabilities & vnt_proto::CAP_FILE_PASTE != 0 {
+            Some(paste(self.entry.key, manifest)?)
+        } else {
+            self.entry
+                .control(ControlMessage::ClipboardOffer(manifest))?;
+            None
+        };
+        *source = Some(PublishedSource {
+            files: Arc::new(self.files),
+            from_drop: true,
+        });
+        self.entry.cancel_source_image();
+        self.entry.cached_image.lock().unwrap().take();
+        Ok(request_id)
+    }
+}
+
 impl std::fmt::Debug for ClipboardService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipboardService").finish_non_exhaustive()
@@ -352,6 +437,8 @@ impl ClipboardService {
         let text = native.clone();
         let images = native.clone();
         let paste = native.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        let file_paste = native.clone();
         let service = Self::with_publishers(
             Arc::new(move |content, _| {
                 if let ClipboardContent::Text(value) = content {
@@ -366,6 +453,13 @@ impl ClipboardService {
             }));
         *service.inner.paste_writer.lock().unwrap() =
             Some(Arc::new(move |text, valid| paste.paste_text(text, valid)));
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            *service.inner.file_paste_writer.lock().unwrap() =
+                Some(Arc::new(move |offer, provider, valid| {
+                    file_paste.paste_files(offer, provider, valid)
+                }));
+        }
         service.spawn_watcher(updates)?;
         Ok(service)
     }
@@ -396,6 +490,7 @@ impl ClipboardService {
                 generation: AtomicU64::new(0),
                 writer,
                 paste_writer: Mutex::new(None),
+                file_paste_writer: Mutex::new(None),
                 publisher,
                 remote_current: Mutex::new(None),
             }),
@@ -493,6 +588,7 @@ impl ClipboardService {
             .is_some_and(|entry| entry.enabled.load(Ordering::Acquire))
     }
     pub fn set_session_enabled(&self, connection: u64, enabled: bool) -> bool {
+        let _guard = self.inner.publication.lock().unwrap();
         let entry = self
             .inner
             .sessions
@@ -516,12 +612,25 @@ impl ClipboardService {
         let Some(entry) = entry else { return };
         entry.file_online.store(available, Ordering::Release);
         if !available {
-            let source = entry.source_offer.lock().unwrap().clone();
+            let source = entry
+                .source_offer
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|source| !source.from_drop);
             entry.stop_operations("文件通道已断开，请恢复后重新粘贴");
             *entry.source_offer.lock().unwrap() = source;
         } else {
-            if let Some(source) = entry.source_offer.lock().unwrap().clone() {
-                let _ = entry.control(ControlMessage::ClipboardOffer(source.manifest.clone()));
+            if let Some(source) = entry
+                .source_offer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|source| !source.from_drop)
+            {
+                let _ = entry.control(ControlMessage::ClipboardOffer(
+                    source.files.manifest.clone(),
+                ));
             }
             let cached = entry.cached_image.lock().unwrap().clone();
             if let Some((mut header, bytes)) = cached {
@@ -530,7 +639,7 @@ impl ClipboardService {
                     *entry.cached_image.lock().unwrap() = Some((header, bytes.clone()));
                     entry.source_image.store(id, Ordering::Release);
                     let _ = entry.control(ControlMessage::ClipboardImage(header));
-                    spawn_image_chunks(entry, bytes, id);
+                    self.inner.spawn_image_chunks(entry, bytes, id);
                 }
             }
         }
@@ -689,6 +798,43 @@ impl ClipboardService {
         self.inner.publish_source(offer, generation, None);
         Ok(())
     }
+    /// Enumerate a Finder drop off the UI thread. The caller rechecks its window and
+    /// screen after enumeration, before committing anything to this connection.
+    pub fn prepare_file_drop(
+        &self,
+        key: u64,
+        paths: &[PathBuf],
+    ) -> Result<PreparedFileDrop, String> {
+        let entry = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or("连接已断开")?;
+        if !entry.file_supported.load(Ordering::Acquire) {
+            return Err("对端不支持文件传输".into());
+        }
+        let epoch = entry.paste_epoch.load(Ordering::Acquire);
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        let current = || {
+            self.inner.enabled.load(Ordering::Acquire)
+                && self.inner.generation.load(Ordering::Acquire) == generation
+                && entry.can_drop_files(epoch)
+        };
+        if !current() {
+            return Err("请检查剪贴板同步开关和文件通道".into());
+        }
+        let files = SourceOffer::collect_checked(allocate(&self.inner.ids)?, paths, &current)?;
+        Ok(PreparedFileDrop {
+            inner: self.inner.clone(),
+            entry,
+            epoch,
+            generation,
+            files,
+        })
+    }
     fn spawn_watcher(&self, updates: std::sync::mpsc::Receiver<()>) -> Result<(), String> {
         // Do not retain the service while waiting: dropping its native publishers
         // unregisters the listener, closes the channel and releases this thread.
@@ -828,6 +974,7 @@ impl Inner {
         let bytes = Arc::new(image.png);
         for entry in self.entries() {
             if !entry.active()
+                || entry.has_file_drop()
                 || entry
                     .control(ControlMessage::ClipboardImage(header))
                     .is_err()
@@ -836,8 +983,39 @@ impl Inner {
             }
             *entry.cached_image.lock().unwrap() = Some((header, bytes.clone()));
             entry.source_image.store(id, Ordering::Release);
-            spawn_image_chunks(entry, bytes.clone(), id);
+            self.spawn_image_chunks(entry, bytes.clone(), id);
         }
+    }
+    fn spawn_image_chunks(&self, entry: Arc<SessionEntry>, bytes: Arc<Vec<u8>>, id: u32) {
+        // Image encoding and native clipboard notifications run on ordinary threads.
+        let Some(runtime) = self.runtime.lock().unwrap().clone() else {
+            return;
+        };
+        let epoch = entry.epoch.load(Ordering::Acquire);
+        runtime.spawn(async move {
+            for (index, data) in bytes
+                .chunks(vnt_proto::control::CLIPBOARD_CHUNK_BYTES)
+                .enumerate()
+            {
+                let permit = tokio::select! {
+                    _ = entry.cancel.cancelled() => return,
+                    result = tokio::time::timeout(Duration::from_secs(30), entry.file_tx.reserve()) => match result { Ok(Ok(p))=>p, _=>return },
+                };
+                if !entry.active()
+                    || entry.epoch.load(Ordering::Acquire) != epoch
+                    || entry.source_image.load(Ordering::Acquire) != id
+                {
+                    return;
+                }
+                permit.send(ControlMessage::ClipboardImageChunk(
+                    pb::ClipboardImageChunk {
+                        image_id: id,
+                        offset: (index * vnt_proto::control::CLIPBOARD_CHUNK_BYTES) as u32,
+                        data: data.to_vec(),
+                    },
+                ));
+            }
+        });
     }
     fn receive_image(self: &Arc<Self>, entry: Arc<SessionEntry>, incoming: IncomingImage) {
         *entry.image_decode.lock().unwrap() = Some(incoming);
@@ -939,7 +1117,10 @@ impl Inner {
             ..Default::default()
         };
         for entry in self.entries() {
-            if !entry.active() || !entry.file_supported.load(Ordering::Acquire) {
+            if !entry.active()
+                || !entry.file_supported.load(Ordering::Acquire)
+                || entry.has_file_drop()
+            {
                 continue;
             }
             let _ = entry.control(ControlMessage::ClipboardOffer(offer.clone()));
@@ -969,6 +1150,22 @@ impl Inner {
                 entry.offer_changed();
             }
         }
+    }
+    fn install_files_locked(
+        &self,
+        entry: &Arc<SessionEntry>,
+        offer: pb::ClipboardOffer,
+    ) -> Arc<RemoteOffer> {
+        self.invalidate_locked();
+        let provider = Arc::new(RemoteOffer {
+            entry: Arc::downgrade(entry),
+            manifest: Arc::new(offer),
+            valid: AtomicBool::new(true),
+        });
+        *entry.target_offer.lock().unwrap() = Some(provider.clone());
+        *self.remote_current.lock().unwrap() = Some(Arc::downgrade(&provider));
+        entry.offer_changed();
+        provider
     }
     fn enumerate(self: &Arc<Self>, generation: u64, sequence: u32, paths: Vec<PathBuf>, id: u32) {
         let mut pending = self.enumeration.lock().unwrap();
@@ -1049,8 +1246,14 @@ impl Inner {
             return;
         }
         for entry in self.entries() {
-            if entry.active() && entry.file_supported.load(Ordering::Acquire) {
-                *entry.source_offer.lock().unwrap() = Some(offer.clone());
+            if entry.active()
+                && entry.file_supported.load(Ordering::Acquire)
+                && !entry.has_file_drop()
+            {
+                *entry.source_offer.lock().unwrap() = Some(PublishedSource {
+                    files: offer.clone(),
+                    from_drop: false,
+                });
                 if entry
                     .control(ControlMessage::ClipboardOffer(offer.manifest.clone()))
                     .is_err()
@@ -1316,17 +1519,33 @@ async fn receiver_loop(
                 let result = tokio::task::spawn_blocking(move || {
                     let check_entry = job_entry.clone();
                     let check_inner = inner.clone();
+                    let has_files = request.files.is_some();
                     let valid: vnt_clip::native::ImageValidity = Arc::new(move || {
                         received.elapsed() < Duration::from_secs(2)
                             && check_inner.enabled.load(Ordering::Acquire)
                             && check_entry.remote_paste.load(Ordering::Acquire)
                             && check_entry.control_online.load(Ordering::Acquire)
+                            && (!has_files || check_entry.file_online.load(Ordering::Acquire))
                             && check_entry.paste_epoch.load(Ordering::Acquire) == epoch
                             && check_entry.active()
                     });
                     let _guard = inner.publication.lock().unwrap();
                     if !valid() {
                         return Err("当前会话不能粘贴，或请求已过期".into());
+                    }
+                    if let Some(offer) = request.files {
+                        let paste = inner
+                            .file_paste_writer
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .ok_or("当前被控端不支持粘贴文件")?;
+                        let provider = inner.install_files_locked(&job_entry, offer);
+                        let result = paste(provider.manifest.clone(), provider, valid);
+                        if result.is_err() {
+                            job_entry.retire_offer();
+                        }
+                        return result;
                     }
                     let paste = inner
                         .paste_writer
@@ -1347,10 +1566,11 @@ async fn receiver_loop(
                     },
                 ));
             }
-            ControlMessage::ClipboardText(text)
-                if inner.enabled.load(Ordering::Acquire) && entry.active() =>
-            {
+            ControlMessage::ClipboardText(text) => {
                 let _guard = inner.publication.lock().unwrap();
+                if !inner.enabled.load(Ordering::Acquire) || !entry.active() {
+                    continue;
+                }
                 inner.invalidate_locked();
                 (inner.writer)(ClipboardContent::Text(text.text), vec![]);
             }
@@ -1388,19 +1608,12 @@ async fn receiver_loop(
                     continue;
                 }
                 let _guard = inner.publication.lock().unwrap();
-                inner.invalidate_locked();
-                let manifest = Arc::new(offer);
-                let provider = Arc::new(RemoteOffer {
-                    entry: Arc::downgrade(&entry),
-                    manifest: manifest.clone(),
-                    valid: AtomicBool::new(true),
-                });
-                *entry.target_offer.lock().unwrap() = Some(provider.clone());
-                *inner.remote_current.lock().unwrap() = Some(Arc::downgrade(&provider));
-                entry.offer_changed();
-                if let Err(e) =
-                    (inner.publisher)(manifest, provider.clone(), vnt_clip::win::sequence_number())
-                {
+                let provider = inner.install_files_locked(&entry, offer);
+                if let Err(e) = (inner.publisher)(
+                    provider.manifest.clone(),
+                    provider.clone(),
+                    vnt_clip::win::sequence_number(),
+                ) {
                     #[cfg(not(target_os = "macos"))]
                     provider.valid.store(false, Ordering::Release);
                     tracing::warn!("发布文件剪贴板失败（可尝试另存为）: {e}");
@@ -1504,34 +1717,6 @@ async fn receiver_loop(
     }
     entry.shutdown("连接已断开");
 }
-fn spawn_image_chunks(entry: Arc<SessionEntry>, bytes: Arc<Vec<u8>>, id: u32) {
-    let epoch = entry.epoch.load(Ordering::Acquire);
-    tokio::spawn(async move {
-        for (index, data) in bytes
-            .chunks(vnt_proto::control::CLIPBOARD_CHUNK_BYTES)
-            .enumerate()
-        {
-            let permit = tokio::select! {
-                _ = entry.cancel.cancelled() => return,
-                result = tokio::time::timeout(Duration::from_secs(30), entry.file_tx.reserve()) => match result { Ok(Ok(p))=>p, _=>return },
-            };
-            if !entry.active()
-                || entry.epoch.load(Ordering::Acquire) != epoch
-                || entry.source_image.load(Ordering::Acquire) != id
-            {
-                return;
-            }
-            permit.send(ControlMessage::ClipboardImageChunk(
-                pb::ClipboardImageChunk {
-                    image_id: id,
-                    offset: (index * vnt_proto::control::CLIPBOARD_CHUNK_BYTES) as u32,
-                    data: data.to_vec(),
-                },
-            ));
-        }
-    });
-}
-
 async fn handle_request(entry: &Arc<SessionEntry>, value: pb::ClipboardRequest) {
     let epoch = entry.epoch.load(Ordering::Acquire);
     let cached = entry
@@ -1619,6 +1804,7 @@ async fn handle_request(entry: &Arc<SessionEntry>, value: pb::ClipboardRequest) 
                 .lock()
                 .unwrap()
                 .as_ref()
+                .map(|source| &source.files)
                 .filter(|o| o.manifest.offer_id == value.offer_id)
                 .cloned()
                 .ok_or("文件清单已替换，请重新复制")?;
@@ -1745,6 +1931,15 @@ pub async fn dispatch_inbound(
     if !permits(&message, entry.capabilities) {
         return Ok(());
     }
+    if let ControlMessage::ClipboardText(text) = &message {
+        // Do not retain text received while sharing is off for a later enable.
+        if !service.is_enabled()
+            || !entry.active()
+            || !vnt_proto::validation::valid_clipboard_text(&text.text)
+        {
+            return Ok(());
+        }
+    }
     if let ControlMessage::ClipboardPaste(request) = &message {
         let id = request.request_id;
         let fresh = id != 0
@@ -1811,6 +2006,9 @@ pub async fn dispatch_inbound(
 
 fn permits(message: &ControlMessage, capabilities: u32) -> bool {
     let required = match message {
+        ControlMessage::ClipboardPaste(request) if request.files.is_some() => {
+            vnt_proto::CAP_TEXT | vnt_proto::CAP_FILES | vnt_proto::CAP_FILE_PASTE
+        }
         ControlMessage::ClipboardText(_)
         | ControlMessage::ClipboardPaste(_)
         | ControlMessage::ClipboardPasteResult(_) => vnt_proto::CAP_TEXT,
@@ -1974,6 +2172,109 @@ mod tests {
             b: reg_b,
             tasks,
         }
+    }
+
+    async fn wait_texts(peer: &Peer, expected: &[&str]) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if peer.writes.lock().unwrap().len() >= expected.len() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("text clipboard did not arrive");
+        assert_eq!(*peer.writes.lock().unwrap(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn text_sharing_is_bidirectional_and_respects_runtime_switches() {
+        let a = Peer::new();
+        let b = Peer::new();
+        let pipe = connect(&a, &b);
+        let text = "中文与 emoji 🦀\r\nsecond line";
+        a.service
+            .on_local_change(ClipboardContent::Text(text.into()));
+        wait_texts(&b, &[text]).await;
+        assert!(a.writes.lock().unwrap().is_empty());
+        b.service
+            .on_local_change(ClipboardContent::Text("reply".into()));
+        wait_texts(&a, &["reply"]).await;
+        // A deliberate second copy and clearing text both remain observable.
+        a.service
+            .on_local_change(ClipboardContent::Text(text.into()));
+        wait_texts(&b, &[text, text]).await;
+        a.service
+            .on_local_change(ClipboardContent::Text(String::new()));
+        wait_texts(&b, &[text, text, ""]).await;
+
+        assert!(a.service.set_session_enabled(pipe.a.key(), false));
+        assert!(!pipe.a.is_enabled());
+        a.service
+            .on_local_change(ClipboardContent::Text("local private".into()));
+        b.service
+            .on_local_change(ClipboardContent::Text("remote private".into()));
+        settled().await;
+        assert_eq!(*a.writes.lock().unwrap(), ["reply"]);
+        assert_eq!(*b.writes.lock().unwrap(), [text, text, ""]);
+        assert!(a.service.set_session_enabled(pipe.a.key(), true));
+        assert!(pipe.a.is_enabled());
+        b.service
+            .on_local_change(ClipboardContent::Text("enabled again".into()));
+        wait_texts(&a, &["reply", "enabled again"]).await;
+
+        b.service.set_enabled(false);
+        assert!(!pipe.b.is_enabled());
+        a.service
+            .on_local_change(ClipboardContent::Text("blocked globally".into()));
+        settled().await;
+        assert_eq!(*b.writes.lock().unwrap(), [text, text, ""]);
+        drop(pipe);
+        a.service
+            .on_local_change(ClipboardContent::Text("after disconnect".into()));
+        settled().await;
+        assert_eq!(*b.writes.lock().unwrap(), [text, text, ""]);
+    }
+
+    #[tokio::test]
+    async fn clipboard_switch_is_per_connection_and_disabled_text_is_never_queued() {
+        let peer = Peer::new();
+        let (first, mut first_control, _first_bulk, _) = endpoint(&peer);
+        let (_second, mut second_control, _second_bulk, _) = endpoint(&peer);
+        assert!(peer.service.set_session_enabled(first.key(), false));
+        peer.service
+            .on_local_change(ClipboardContent::Text("one active connection".into()));
+        assert!(first_control.try_recv().is_err());
+        assert!(matches!(second_control.try_recv().unwrap(),
+            ControlMessage::ClipboardText(text) if text.text == "one active connection"));
+
+        let (tx, mut rx) = mpsc::channel(1);
+        dispatch_inbound(
+            &peer.service,
+            first.key(),
+            &tx,
+            ControlMessage::ClipboardText(pb::ClipboardText {
+                text: "received while disabled".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(peer.service.set_session_enabled(first.key(), true));
+        assert!(rx.try_recv().is_err());
+        dispatch_inbound(
+            &peer.service,
+            first.key(),
+            &tx,
+            ControlMessage::ClipboardText(pb::ClipboardText {
+                text: "new copy".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), ControlMessage::ClipboardText(text) if text.text == "new copy")
+        );
     }
     async fn read(
         op: Arc<dyn FileOperation>,
@@ -2354,6 +2655,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
+            .files
             .manifest
             .clone();
         source
@@ -2669,6 +2971,145 @@ mod tests {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn file_drop_reports_poisoned_publication_without_sending() {
+        let service = ClipboardService::with_writer(Arc::new(|_, _| {}));
+        let (control_tx, _control) = mpsc::channel(8);
+        let (file_tx, _files) = mpsc::channel(8);
+        let (_incoming, in_rx) = mpsc::channel(8);
+        let registration = service.register(SessionSpec {
+            capabilities: vnt_proto::CAP_FILES | vnt_proto::CAP_FILE_PASTE,
+            session_id: 7,
+            file_tx,
+            control_tx,
+            in_rx,
+            session_cancel: CancellationToken::new(),
+            sink: Arc::new(crate::NoopEventSink),
+            enabled: true,
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dropped.txt");
+        std::fs::write(&path, b"poisoned clipboard").unwrap();
+        let prepared = service
+            .prepare_file_drop(registration.key(), &[path])
+            .unwrap();
+        let worker = service.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = worker.inner.publication.lock().unwrap();
+            panic!("simulate an earlier clipboard worker panic");
+        })
+        .join()
+        .is_err());
+        assert_eq!(
+            prepared
+                .send(|_, _| panic!("a poisoned clipboard must not publish files"))
+                .unwrap_err(),
+            "剪贴板状态异常，请重新启动应用"
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_image_workers_keep_the_clipboard_available_for_file_drops() {
+        let service = ClipboardService::with_writer(Arc::new(|_, _| {}));
+        let (control_tx, mut control) = mpsc::channel(32);
+        let (file_tx, mut files) = mpsc::channel(32);
+        let (_incoming, in_rx) = mpsc::channel(8);
+        let registration = service.register(SessionSpec {
+            capabilities: vnt_proto::CAP_TEXT
+                | vnt_proto::CAP_IMAGE
+                | vnt_proto::CAP_FILES
+                | vnt_proto::CAP_FILE_PASTE,
+            session_id: 7,
+            file_tx,
+            control_tx,
+            in_rx,
+            session_cancel: CancellationToken::new(),
+            sink: Arc::new(crate::NoopEventSink),
+            enabled: true,
+        });
+        let key = registration.key();
+        let mut seed = 123456789u32;
+        let pixels: Vec<u8> = (0..256 * 256 * 4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let image = vnt_clip::image::from_rgba(256, 256, &pixels).unwrap();
+        let expected = image.png.clone();
+        assert!(expected.len() > vnt_proto::control::CLIPBOARD_CHUNK_BYTES);
+        let worker = service.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            worker.on_local_change(ClipboardContent::Image(image));
+        })
+        .join()
+        .expect("native image worker must not panic or poison clipboard publication");
+
+        async fn receive_image(
+            control: &mut mpsc::Receiver<ControlMessage>,
+            files: &mut mpsc::Receiver<ControlMessage>,
+        ) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let header = loop {
+                    if let ControlMessage::ClipboardImage(header) = control.recv().await.unwrap() {
+                        break header;
+                    }
+                };
+                let mut bytes = Vec::new();
+                while bytes.len() < header.total_bytes as usize {
+                    let ControlMessage::ClipboardImageChunk(chunk) = files.recv().await.unwrap()
+                    else {
+                        continue;
+                    };
+                    if chunk.image_id == header.image_id {
+                        assert_eq!(chunk.offset as usize, bytes.len());
+                        bytes.extend_from_slice(&chunk.data);
+                    }
+                }
+                bytes
+            })
+            .await
+            .expect("native worker must deliver every image chunk")
+        }
+        assert_eq!(receive_image(&mut control, &mut files).await, expected);
+
+        let worker = service.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            worker.transport_changed(key, false);
+            worker.transport_changed(key, true);
+        })
+        .join()
+        .expect("file-channel recovery must use the registered runtime too");
+        assert_eq!(receive_image(&mut control, &mut files).await, expected);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dropped.txt");
+        std::fs::write(&path, b"drop after image copy").unwrap();
+        let worker = service.clone();
+        let request = std::thread::spawn(move || {
+            worker
+                .prepare_file_drop(key, &[path])?
+                .send(|connection, offer| {
+                    assert_eq!(connection, key);
+                    assert_eq!(offer.items.len(), 1);
+                    Ok(42)
+                })
+        })
+        .join()
+        .expect("submitting a file drop must keep the GUI alive")
+        .unwrap();
+        assert_eq!(request, Some(42));
+        assert!(!service.inner.publication.is_poisoned());
+        drop(registration);
+    }
+
     #[tokio::test]
     async fn negotiated_clipboard_types_and_shutdown_do_not_touch_native_clipboard() {
         let service = ClipboardService::with_writer(Arc::new(|_, _| {}));
@@ -2753,6 +3194,7 @@ mod paste_tests {
             ControlMessage::ClipboardPaste(pb::ClipboardPaste {
                 request_id: id,
                 text: "中文🙂".into(),
+                files: None,
             }),
         )
         .await

@@ -19,6 +19,8 @@ pub struct SessionSpec {
 }
 pub trait ClipboardRegistration: Send + Sync {
     fn key(&self) -> u64;
+    /// Current global and per-session policy, rather than the handshake default.
+    fn is_enabled(&self) -> bool;
 }
 pub trait ClipboardService: Send + Sync + 'static {
     fn capabilities(&self) -> u32;

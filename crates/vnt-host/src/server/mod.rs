@@ -1369,13 +1369,20 @@ async fn handle_channel<
     let fec =
         vnt_net::fec::Sender::negotiated(hello.fec_version, transport != vnt_proto::Transport::Tcp);
     let audio_enabled = cfg.audio && hello.audio_enabled;
+    let mut capabilities = hello.capabilities & vnt_proto::platform_capabilities();
+    if !clipboard_enabled || view_only {
+        capabilities &= !(vnt_proto::CAP_TEXT
+            | vnt_proto::CAP_IMAGE
+            | vnt_proto::CAP_FILES
+            | vnt_proto::CAP_FILE_PASTE);
+    }
     if channel
         .send(&ControlMessage::Welcome(pb::Welcome {
             virtual_display: None,
             encoder_mode: requested_encoder_mode as i32,
             system: vnt_proto::system::local() as i32,
             color_depth,
-            capabilities: hello.capabilities & vnt_proto::platform_capabilities(),
+            capabilities,
             fec_version: if fec.is_some() {
                 vnt_net::fec::VERSION
             } else {
@@ -1561,7 +1568,7 @@ async fn handle_channel<
         mpsc::channel::<crate::clipboard::InboundClipboard>(crate::clipboard::INBOUND_QUEUE);
     // 守卫 drop（含握手后的所有退出路径）即注销会话：取消进行中的传输
     let clipboard_guard = clipboard.register(crate::clipboard::SessionSpec {
-        capabilities: hello.capabilities & vnt_proto::platform_capabilities(),
+        capabilities,
         session_id,
         file_tx: clip_tx,
         control_tx: control_tx.clone(),
@@ -1855,6 +1862,7 @@ async fn handle_channel<
             id: session_id,
             inner: injector,
             owners: input_owners.clone(),
+            feedback: feedback.clone(),
         });
 
     if let Some(desktop) = &service_desktop {
@@ -2593,32 +2601,35 @@ fn pipeline_loop(
             if !control_connected.load(Ordering::Acquire) {
                 udp_reconfigure.store(true, Ordering::Release);
             }
-            if control_tx
-                .try_send(stream_config(
-                    service_desktop.is_some(),
-                    desktop_generation,
-                    pb::StreamReset {
-                        codec: codec.to_proto() as i32,
-                        video_format: match (hdr, full_chroma) {
-                            (false, false) => pb::VideoFormat::VideoYuv4208,
-                            (false, true) => pb::VideoFormat::VideoYuv4448,
-                            (true, false) => pb::VideoFormat::VideoHdr42010,
-                            (true, true) => pb::VideoFormat::VideoHdr44410,
-                        } as i32,
-                        video_format_reason: runtime_format_reason.clone(),
-                        epoch,
-                        width: $width,
-                        height: $height,
-                        fps: $fps,
-                        decoder_config: Vec::new(),
-                        video_capabilities,
-                    },
-                ))
-                .is_err()
-            {
-                fatal!("流参数更新无法送达，结束会话");
+            // StreamReset must reach the writer before the new reference.
+            // A temporary full queue can drain under the writer's deadline.
+            let Some((slot, _)) = video::reserve_output(&runtime, &control_tx, &pipeline_cancel)
+            else {
+                if !pipeline_cancel.is_cancelled() {
+                    fatal!("流参数更新无法送达，结束会话");
+                }
                 break;
-            }
+            };
+            slot.send(stream_config(
+                service_desktop.is_some(),
+                desktop_generation,
+                pb::StreamReset {
+                    codec: codec.to_proto() as i32,
+                    video_format: match (hdr, full_chroma) {
+                        (false, false) => pb::VideoFormat::VideoYuv4208,
+                        (false, true) => pb::VideoFormat::VideoYuv4448,
+                        (true, false) => pb::VideoFormat::VideoHdr42010,
+                        (true, true) => pb::VideoFormat::VideoHdr44410,
+                    } as i32,
+                    video_format_reason: runtime_format_reason.clone(),
+                    epoch,
+                    width: $width,
+                    height: $height,
+                    fps: $fps,
+                    decoder_config: Vec::new(),
+                    video_capabilities,
+                },
+            ));
             tracing::info!(
                 reset_reason = $reason,
                 epoch,
@@ -2997,9 +3008,7 @@ fn pipeline_loop(
             congestion.constrain_budget(budget, updated_at);
         }
         let transport_budget_age = congestion.budget_age(now);
-        if let Some((report, received_at)) = feedback.take() {
-            congestion.on_feedback(report, received_at);
-        }
+        feedback.update(&mut congestion, now);
         congestion.set_background(background.load(Ordering::Acquire));
         congestion.tick(now);
         congestion.apply_pacing();
@@ -3729,6 +3738,7 @@ struct SessionInputInjector {
     id: u32,
     inner: Arc<dyn vnt_input::InputInjector + Send + Sync>,
     owners: Arc<std::sync::Mutex<InputOwners>>,
+    feedback: Arc<FeedbackInbox>,
 }
 
 fn owned_input<K: Eq + std::hash::Hash + Copy>(
@@ -3782,7 +3792,11 @@ impl vnt_input::InputInjector for SessionInputInjector {
         self.inner.mouse_move(x, y)
     }
     fn wheel(&self, dx: f32, dy: f32) -> vnt_input::InputResult<()> {
-        self.inner.wheel(dx, dy)
+        self.inner.wheel(dx, dy)?;
+        if dx != 0.0 || dy != 0.0 {
+            self.feedback.on_scroll(Instant::now());
+        }
+        Ok(())
     }
     fn mouse_button(
         &self,
@@ -4186,6 +4200,8 @@ mod encoder_restart_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replacement_keyframe_uses_announced_epoch_and_reports_active_encoder() {
         let (control_tx, mut control_rx) = mpsc::channel(32);
+        let busy_writer = control_tx.clone();
+        let blocked = busy_writer.try_reserve_many(32).unwrap();
         let (net_tx, mut net_rx) = mpsc::channel(2);
         let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
         let resources = SessionResources {
@@ -4230,6 +4246,13 @@ mod encoder_restart_tests {
         });
 
         let verified = tokio::time::timeout(Duration::from_secs(5), async {
+            // Neither a frame nor an EOF should overtake the blocked StreamReset.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), net_rx.recv())
+                    .await
+                    .is_err()
+            );
+            drop(blocked);
             for revision in 1..=2 {
                 let frame = net_rx.recv().await.unwrap();
                 let ControlMessage::StreamReset(config) = control_rx.try_recv().unwrap() else {
@@ -4315,12 +4338,14 @@ mod input_tests {
             id: 1,
             inner: injector.clone(),
             owners: owners.clone(),
+            feedback: Default::default(),
         };
         let second = SessionInputInjector {
             desktop: None,
             id: 2,
             inner: injector.clone(),
             owners: owners.clone(),
+            feedback: Default::default(),
         };
         for input in [&first, &second] {
             input.key(30, false, true).unwrap();
@@ -4332,6 +4357,7 @@ mod input_tests {
             id: 3,
             inner: injector.clone(),
             owners: owners.clone(),
+            feedback: Default::default(),
         };
         unrelated.key(30, false, false).unwrap();
         drop(first);
@@ -4351,6 +4377,7 @@ mod input_tests {
             id: 1,
             inner: injector.clone(),
             owners: owners.clone(),
+            feedback: Default::default(),
         };
         input.key(30, false, true).unwrap();
         injector.fail_release.store(true, Ordering::Relaxed);

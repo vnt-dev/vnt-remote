@@ -46,6 +46,14 @@ impl ClipboardRegistration for Registration {
     fn key(&self) -> u64 {
         self.key
     }
+    fn is_enabled(&self) -> bool {
+        self.service.upgrade().is_some_and(|service| {
+            let entry = service.entry.lock().unwrap();
+            entry
+                .as_ref()
+                .is_some_and(|e| e.key == self.key && e.enabled && !e.cancel.is_cancelled())
+        })
+    }
 }
 impl Drop for Registration {
     fn drop(&mut self) {

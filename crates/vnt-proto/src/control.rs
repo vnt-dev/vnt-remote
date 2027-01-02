@@ -633,7 +633,15 @@ pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, De
         }
         MessageType::ClipboardPaste => {
             let m = pb::ClipboardPaste::decode(body)?;
-            if m.request_id == 0 || !crate::validation::valid_clipboard_text(&m.text) {
+            let valid = match &m.files {
+                Some(files) => {
+                    m.text.is_empty()
+                        && files.offer_id != 0
+                        && crate::validation::valid_clipboardoffer(files)
+                }
+                None => crate::validation::valid_clipboard_text(&m.text),
+            };
+            if m.request_id == 0 || !valid {
                 return Err(DecodeError::Mismatch);
             }
             ControlMessage::ClipboardPaste(m)

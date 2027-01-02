@@ -276,12 +276,35 @@ pub fn client_set_clipboard_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     let state = app.state.as_ref();
-    if !state
-        .clipboard
-        .set_session_enabled(connection_id.parse().map_err(|_| "连接标识无效")?, enabled)
+    let key = connection_id.parse().map_err(|_| "连接标识无效")?;
+    let mut clients = state.client.lock().unwrap();
+    let connection = clients
+        .values_mut()
+        .find(|c| {
+            c.info
+                .as_ref()
+                .is_some_and(|info| info.clipboard_connection_id == connection_id)
+        })
+        .ok_or("会话不存在")?;
+    let handle = connection.handle.as_ref().ok_or("连接已断开")?;
+    let info = connection.info.as_mut().ok_or("会话不存在")?;
+    if handle.is_closed() {
+        return Err("连接已断开".into());
+    }
+    if info.view_only
+        || info.capabilities & (vnt_proto::CAP_TEXT | vnt_proto::CAP_IMAGE | vnt_proto::CAP_FILES)
+            == 0
     {
+        return Err("当前会话不允许共享剪贴板".into());
+    }
+    if enabled && (!handle.control_available() || !handle.bridge.desktop_ready()) {
+        return Err("远端桌面暂不可用，请恢复后开启剪贴板共享".into());
+    }
+    if !state.clipboard.set_session_enabled(key, enabled) {
         return Err("会话不存在".into());
     }
+    info.clipboard_enabled = enabled;
+    drop(clients);
     app.post(crate::UiEvent::Refresh);
     Ok(())
 }

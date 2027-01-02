@@ -12,6 +12,7 @@ name = "vnt_remote_lib"
 embed-resource = "3"
 
 [dependencies]
+vnt-crash.workspace = true
 qrcodegen = "1.8"
 cpui = "=0.4.3"
 cpui-desktop = "=0.4.3"

@@ -1,5 +1,5 @@
-//! One canvas per stream worker. A published texture is immutable for the life
-//! of its window/preview lease. Only successfully composed frames become bases.
+//! A published texture is immutable for the life of its window/preview lease.
+//! Only successfully composed frames become bases.
 use crate::{
     decoder::{Decoder, Frame, FrameInfo},
     gpu::Gpu,
@@ -195,10 +195,17 @@ impl AtlasDecoder {
 pub(crate) struct RegionCanvas {
     hardware: bool,
     previous: Option<(u64, u64, Arc<Frame>)>,
+    // While a refinement is incomplete, live updates also need the last
+    // displayed pixels, without any of the scattered background patches.
+    visible: Option<Arc<Frame>>,
     atlases: VecDeque<AtlasDecoder>,
     compositor: Option<Compositor>,
 }
 impl RegionCanvas {
+    pub fn refining(&self) -> bool {
+        self.visible.is_some()
+    }
+
     pub fn replace(&mut self, frame: Arc<Frame>, trace: &FrameTrace, key: bool) {
         if !frame.canvas && self.hardware != (frame.info.hardware != 0) {
             self.hardware = frame.info.hardware != 0;
@@ -209,6 +216,7 @@ impl RegionCanvas {
                 atlas.retire();
             }
         }
+        self.visible = None;
         self.previous = Some((trace.epoch, trace.frame_id, frame));
     }
     fn atlas(
@@ -348,14 +356,28 @@ impl RegionCanvas {
         if self.compositor.is_none() {
             self.compositor = Some(Compositor::new(gpu)?);
         }
-        let frame = Arc::new(
-            self.compositor
-                .as_mut()
-                .unwrap()
-                .apply(&previous, &update, &sources, pts)?,
-        );
-        self.replace(frame.clone(), trace, false);
-        Ok(frame)
+        let compositor = self.compositor.as_mut().unwrap();
+        let reference = Arc::new(compositor.apply(&previous, &update, &sources, pts)?);
+
+        // Refinements reuse the committed capture and contain only one atlas
+        // or inline pixels. A new capture, move or masked picture can arrive
+        // between two batches. Decode it once, then apply it to both bases.
+        let live = trace.host.is_some()
+            || !update.plan.moves.is_empty()
+            || update.plan.route == Route::Masked
+            || update.second.is_some();
+        let output = if trace.refinement_continues {
+            self.visible.get_or_insert(previous);
+            reference.clone()
+        } else if let Some(visible) = self.visible.as_mut().filter(|_| live) {
+            *visible = Arc::new(compositor.apply(visible, &update, &sources, pts)?);
+            visible.clone()
+        } else {
+            self.visible = None;
+            reference.clone()
+        };
+        self.previous = Some((trace.epoch, trace.frame_id, reference));
+        Ok(output)
     }
 }
 

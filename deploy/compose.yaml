@@ -22,6 +22,10 @@ services:
     environment:
       LISTEN: 0.0.0.0:8787
       DATABASE: /data/registrations.db
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      VNT_SENTRY_MINIDUMPS: ${VNT_SENTRY_MINIDUMPS:-0}
+      XDG_CACHE_HOME: /data/.cache
       ICE_URLS: stun:${DOMAIN}:3478,turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
       TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET}
     volumes:

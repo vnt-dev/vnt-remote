@@ -4,7 +4,7 @@ members = ["crates/*", "desktop", "vendor/vnt-core"]
 exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_platform_linux", "vendor/gpui_renderer_wgpu", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -51,6 +51,7 @@ getrandom = "0.3"
 tempfile = "3"
 tokio-util = { version = "0.7", features = ["rt"] }
 
+vnt-crash = { path = "crates/vnt-crash" }
 vnt-proto = { path = "crates/vnt-proto" }
 vnt-net = { path = "crates/vnt-net" }
 vnt-capture = { path = "crates/vnt-capture" }

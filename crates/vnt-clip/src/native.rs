@@ -650,14 +650,58 @@ pub fn pump() {
 pub type ImageValidity = Arc<dyn Fn() -> bool + Send + Sync>;
 enum Command {
     Image(crate::image::PreparedImage, u32, ImageValidity),
-    Files(Arc<ClipboardOffer>, Arc<dyn FileProvider>, u32),
+    Files(
+        Arc<ClipboardOffer>,
+        Arc<dyn FileProvider>,
+        u32,
+        Option<FilePaste>,
+    ),
     Text(String, u32),
+}
+struct FilePaste {
+    valid: ImageValidity,
+    reply: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
 }
 struct PasteJob {
     text: String,
     valid: ImageValidity,
     reply: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
 }
+
+fn publish_files(
+    offer: Arc<ClipboardOffer>,
+    provider: Arc<dyn FileProvider>,
+    sequence: u32,
+    paste: Option<&FilePaste>,
+    current: &mut Option<IDataObject>,
+) -> std::result::Result<(), String> {
+    let object = data_object(offer, provider.clone())?;
+    let mut error = String::new();
+    for _ in 0..20 {
+        if !provider.available() || paste.is_some_and(|p| !(p.valid)()) {
+            return Err("文件剪贴板已替换或粘贴请求已过期".into());
+        }
+        if crate::win::sequence_number() != sequence && !crate::win::is_ours().unwrap_or(false) {
+            return Err("本机剪贴板已更新".into());
+        }
+        if let Err(e) = unsafe { OleSetClipboard(&object) } {
+            error = e.to_string();
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        let object = current.insert(object);
+        if let Some(paste) = paste {
+            if !(paste.valid)() || !provider.available() || !is_current_object(object) {
+                return Err("文件剪贴板已替换或粘贴请求已过期".into());
+            }
+            vnt_input::paste_shortcut().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    Err(error)
+}
+
 /// A single latest publication slot coalesces rapid changes without retaining old manifests.
 #[derive(Clone)]
 pub struct NativeClipboard {
@@ -739,7 +783,7 @@ impl NativeClipboard {
                     let command = work.lock().unwrap().take();
                     if let Some(command) = command {
                         let sequence = match &command {
-                            Command::Files(_, _, seq)
+                            Command::Files(_, _, seq, _)
                             | Command::Text(_, seq)
                             | Command::Image(_, seq, _) => *seq,
                         };
@@ -755,32 +799,18 @@ impl NativeClipboard {
                                 }
                                 current = None;
                             }
-                            Command::Files(offer, provider, _) => {
-                                if !provider.available() {
-                                    continue;
-                                }
-                                match data_object(offer, provider.clone()).and_then(|obj| {
-                                    let mut error = String::new();
-                                    for _ in 0..20 {
-                                        if !provider.available() {
-                                            return Err("剪贴板已替换".into());
-                                        }
-                                        if crate::win::sequence_number() != sequence
-                                            && !crate::win::is_ours().unwrap_or(false)
-                                        {
-                                            return Err("本机剪贴板已更新".into());
-                                        }
-                                        match unsafe { OleSetClipboard(&obj) } {
-                                            Ok(()) => return Ok(obj),
-                                            Err(e) => error = e.to_string(),
-                                        }
-                                        pump();
-                                        std::thread::sleep(std::time::Duration::from_millis(5));
-                                    }
-                                    Err(error)
-                                }) {
-                                    Ok(obj) => current = Some(obj),
-                                    Err(e) => log::warn!("发布原生文件剪贴板失败: {e}"),
+                            Command::Files(offer, provider, _, paste) => {
+                                let result = publish_files(
+                                    offer,
+                                    provider,
+                                    sequence,
+                                    paste.as_ref(),
+                                    &mut current,
+                                );
+                                if let Some(paste) = paste {
+                                    let _ = paste.reply.send(result);
+                                } else if let Err(e) = result {
+                                    log::warn!("发布原生文件剪贴板失败: {e}");
                                 }
                             }
                             Command::Text(text, _) => {
@@ -837,8 +867,28 @@ impl NativeClipboard {
         if !self.alive.load(Ordering::Acquire) {
             return Err("OLE 线程已停止".into());
         }
-        *self.pending.lock().unwrap() = Some(Command::Files(offer, provider, sequence));
+        *self.pending.lock().unwrap() = Some(Command::Files(offer, provider, sequence, None));
         Ok(())
+    }
+    /// Only the STA that successfully installed this exact OLE object may paste it.
+    pub fn paste_files(
+        &self,
+        offer: Arc<ClipboardOffer>,
+        provider: Arc<dyn FileProvider>,
+        valid: ImageValidity,
+    ) -> std::result::Result<(), String> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("OLE 线程已停止".into());
+        }
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        *self.pending.lock().unwrap() = Some(Command::Files(
+            offer,
+            provider,
+            crate::win::sequence_number(),
+            Some(FilePaste { valid, reply }),
+        ));
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "文件剪贴板已替换或粘贴超时".to_string())?
     }
     pub fn image(
         &self,

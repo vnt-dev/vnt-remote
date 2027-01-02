@@ -159,8 +159,8 @@
       "buildSettings" = {
         "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.sharedqa";
         "VNT_DISPLAY_NAME" = "VNT Remote QA";
-        "MARKETING_VERSION" = "0.4.1";
-        "CURRENT_PROJECT_VERSION" = "6";
+        "MARKETING_VERSION" = "0.4.2";
+        "CURRENT_PROJECT_VERSION" = "7";
         "PRODUCT_NAME" = "VNTRemote";
         "PRODUCT_MODULE_NAME" = "VNTRemote";
         "INFOPLIST_FILE" = "Info.plist";
@@ -242,8 +242,8 @@
       "buildSettings" = {
         "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote";
         "VNT_DISPLAY_NAME" = "VNT Remote";
-        "MARKETING_VERSION" = "0.4.1";
-        "CURRENT_PROJECT_VERSION" = "6";
+        "MARKETING_VERSION" = "0.4.2";
+        "CURRENT_PROJECT_VERSION" = "7";
         "PRODUCT_NAME" = "VNTRemote";
         "PRODUCT_MODULE_NAME" = "VNTRemote";
         "INFOPLIST_FILE" = "Info.plist";

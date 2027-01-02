@@ -257,8 +257,12 @@ fn router(hub: Hub) -> Router {
         )
         .with_state(hub)
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let _sentry = vnt_crash::init(env!("CARGO_BIN_NAME"));
+    tokio::runtime::Runtime::new()?.block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
     let ice = env("ICE_URLS", "")
         .split(',')

@@ -85,6 +85,25 @@ impl NativeClipboard {
         vnt_macos::clipboard_files(&cache.names(), sequence, cache)
     }
     #[cfg(target_os = "macos")]
+    pub fn paste_files(
+        &self,
+        manifest: Arc<vnt_proto::pb::ClipboardOffer>,
+        provider: Arc<dyn FileProvider>,
+        valid: ImageValidity,
+    ) -> Result<(), String> {
+        if manifest.total_bytes > crate::files::PASTE_LIMIT {
+            return Err("访达单次粘贴上限为 1 GiB，请分批拖入".into());
+        }
+        if !valid() {
+            return Err("粘贴请求已取消或过期".into());
+        }
+        self.files(manifest, provider.clone(), crate::win::sequence_number())?;
+        if !valid() || !provider.available() {
+            return Err("文件剪贴板已替换或粘贴请求已过期".into());
+        }
+        vnt_input::paste_shortcut().map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
     pub fn image(
         &self,
         image: crate::image::PreparedImage,

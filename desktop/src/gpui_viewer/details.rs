@@ -110,7 +110,7 @@ impl Viewer {
     }
 
     #[cfg(target_os = "macos")]
-    fn clipboard_offer(&self) -> Option<(String, u32)> {
+    pub(super) fn clipboard_offer(&self) -> Option<(String, u32)> {
         let info = self.info.as_ref().filter(|info| !info.view_only)?;
         let key = info.clipboard_connection_id.parse().ok()?;
         let offer = self.app.state.as_ref().clipboard.file_offer(key)?;
@@ -118,7 +118,12 @@ impl Viewer {
     }
 
     #[cfg(target_os = "macos")]
-    fn save_clipboard_files(&mut self, connection: String, offer: u32, cx: &mut Context<Self>) {
+    pub(super) fn save_clipboard_files(
+        &mut self,
+        connection: String,
+        offer: u32,
+        cx: &mut Context<Self>,
+    ) {
         self.release();
         let app = self.app.clone();
         let result = tokio::task::spawn(async move {
@@ -130,7 +135,7 @@ impl Viewer {
                 Err(error) => Some(error.to_string()),
             };
             let _ = view.update(cx, |view, cx| {
-                view.diagnostics_error = error;
+                view.clipboard_message = error.unwrap_or_default();
                 cx.notify();
             });
         })
@@ -427,16 +432,6 @@ impl Viewer {
             .when_some(self.diagnostics_error.clone(), |panel, error| {
                 panel.child(error)
             });
-        #[cfg(target_os = "macos")]
-        let panel = panel.when_some(self.clipboard_offer(), |panel, (connection, offer)| {
-            panel.child(control(
-                "save-file-offer",
-                "剪贴板文件另存为…",
-                cx.listener(move |view, _, _, cx| {
-                    view.save_clipboard_files(connection.clone(), offer, cx);
-                }),
-            ))
-        });
         panel
     }
 }

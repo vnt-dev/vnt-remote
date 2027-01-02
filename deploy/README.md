@@ -4,7 +4,9 @@
 
 在 `deploy` 目录复制 `.env.example` 为 `.env`。填写域名、证书路径和 `TURN_ADDRESS`。使用公网 IP，若服务器经 NAT 映射，填写 `公网IP/内网IP`，并按原端口映射中继范围。用 `openssl rand -hex 32` 生成 `TURN_SECRET`，信令和 coturn 共享该值。
 
-## 使用 0.4.1 交付包
+如需向 Sentry 发送信令服务的 Rust panic 报告，在 `.env` 填写项目的客户端 `SENTRY_DSN`。`VNT_SENTRY_MINIDUMPS=1` 会额外启动原生崩溃报告进程并上传可能含会话内存的转储，默认关闭。更改配置后按下方对应的部署方式重新创建信令容器。
+
+## 使用 0.4.2 交付包
 
 Linux x86_64 主机可直接使用压缩包中的 `vnt-signal` 和 `web/dist`。在解压根目录校验文件后进入 `deploy`。首次部署需要获取 Debian、Caddy 和 coturn 运行镜像。后续更新使用同一组 Compose 文件，沿用原 `.env` 和项目名以保留登记数据。
 

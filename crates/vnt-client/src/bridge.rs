@@ -121,6 +121,15 @@ pub struct BridgeHandle {
 }
 
 impl BridgeHandle {
+    pub fn desktop_ready(&self) -> bool {
+        self.stream_info
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|info| serde_json::from_str::<serde_json::Value>(info).ok())
+            .is_none_or(|info| info["desktopReady"] != false)
+    }
+
     pub fn refresh_views(&self) {
         if let Some(info) = self.stream_info.lock().unwrap().clone() {
             let _ = self.sender.send(BridgeMsg::Text(info));

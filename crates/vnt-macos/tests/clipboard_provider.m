@@ -19,14 +19,17 @@ static void fileClipboard(void) {
         assert([[items[0] stringForType:NSPasteboardTypeFileURL] isEqualToString:@"file:///tmp/vnt-test-one"]);
         assert([[items[1] stringForType:NSPasteboardTypeFileURL] isEqualToString:@"file:///tmp/vnt-test-two"]);
         assert(state.fetches == 2); // Rust caches both files behind this callback.
-        state.valid = false;
-        [board clearContents];
-        [board releaseGlobally];
     }
+    // AppKit has fulfilled every promise, but Finder still needs to open the URLs.
+    NSDate *read = [NSDate dateWithTimeIntervalSinceNow:0.25];
+    while (read.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    assert(state.destroyed == 0);
+    [board clearContents];
     // Provider disposal must release Rust ownership, including failed publications.
     NSDate *end = [NSDate dateWithTimeIntervalSinceNow:1];
     while (!state.destroyed && end.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     assert(state.destroyed == 1);
+    [board releaseGlobally];
     FileTest stale={0,0,true};
     @autoreleasepool {
         NSPasteboard *other=[NSPasteboard pasteboardWithUniqueName];

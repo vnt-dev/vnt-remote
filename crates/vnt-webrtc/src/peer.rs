@@ -856,6 +856,7 @@ fn browser_input(
                 out.push(wrap(Msg::ClipboardPaste(pb::ClipboardPaste {
                     request_id: 1,
                     text: text.into(),
+                    files: None,
                 })));
             }
         }

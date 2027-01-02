@@ -1,5 +1,4 @@
 //! Cancellable backpressure for the encoder thread.
-use super::VideoOut;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -94,11 +93,11 @@ pub(super) fn create_encoder(
     Ok(encoder)
 }
 
-pub(super) fn reserve_output(
+pub(super) fn reserve_output<T>(
     runtime: &tokio::runtime::Handle,
-    tx: &mpsc::Sender<VideoOut>,
+    tx: &mpsc::Sender<T>,
     cancel: &CancellationToken,
-) -> Option<(mpsc::OwnedPermit<VideoOut>, Duration)> {
+) -> Option<(mpsc::OwnedPermit<T>, Duration)> {
     let started = Instant::now();
     let permit = runtime.block_on(async {
         tokio::select! {
@@ -112,6 +111,7 @@ pub(super) fn reserve_output(
 
 #[cfg(test)]
 mod tests {
+    use super::super::VideoOut;
     use super::*;
     use std::sync::Arc;
     use vnt_capture::CapturedFrame;

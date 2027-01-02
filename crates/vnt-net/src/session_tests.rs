@@ -243,12 +243,10 @@ async fn full_video_mailbox_preserves_references_without_blocking_control() {
     let (control_tx, mut control_rx) = mpsc::channel(1);
     let (file_tx, _files) = mpsc::channel(1);
     let (media_tx, mut media_rx) = mpsc::channel(1);
-    let (events, _events_rx) = mpsc::channel(1);
     let producer = Outgoing {
         local: None,
         lanes: [control_tx, file_tx, media_tx],
         tcp_media: Arc::new(AtomicBool::new(true)),
-        events,
     };
     let frame = |pts_ms| {
         Msg::VideoFrame(pb::VideoFrame {
@@ -313,6 +311,48 @@ async fn queued_rejection_reaches_peer_when_application_drops_immediately() {
         Msg::Denied(reason) if reason.reason == "password changed")
     );
     server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_burst_survives_a_blocked_writer_and_a_heartbeat_in_order() {
+    let (server, client) = tokio::io::duplex(1);
+    let endpoint = start(
+        Wire::new(Box::new(server)),
+        Some((SessionListener::default(), [127, 0, 0, 1].into())),
+        None,
+        false,
+        None,
+    );
+    let mut peer = Wire::new(Box::new(client));
+    endpoint
+        .send(Msg::Welcome(pb::Welcome {
+            system: vnt_proto::system::local() as i32,
+            host_edition: pb::HostEdition::Portable as i32,
+            session_id: 123,
+            transport: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(receive(&mut peer).await.unwrap(), Msg::Welcome(_)));
+
+    let outgoing = endpoint.outgoing.clone();
+    let burst = tokio::spawn(async move {
+        for timestamp_ms in 1..=160 {
+            outgoing.send(Msg::Ping(pb::Ping { timestamp_ms })).await?;
+        }
+        io::Result::Ok(())
+    });
+    // Both the eight-slot writer and the application queue are full when
+    // the two-second heartbeat fires. The writer deadline is five seconds.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(!burst.is_finished());
+    for expected in 1..=160 {
+        assert!(
+            matches!(receive(&mut peer).await.unwrap(), Msg::Ping(p) if p.timestamp_ms == expected)
+        );
+    }
+    burst.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1127,6 +1167,7 @@ async fn paste_commands_are_not_queued_for_recovery() {
     let paste = Msg::ClipboardPaste(pb::ClipboardPaste {
         request_id: 1,
         text: "never replay".into(),
+        files: None,
     });
     assert!(supervisor.outgoing(paste.clone(), CONTROL).await.unwrap());
     assert!(supervisor

@@ -113,6 +113,8 @@ pub const CAP_RESOLUTION: u32 = 8;
 pub const CAP_CURSOR: u32 = 16;
 pub const CAP_VIRTUAL: u32 = 32;
 pub const CAP_EXCLUSIVE: u32 = 64;
+/// A screen-scoped paste command can carry a file offer instead of text.
+pub const CAP_FILE_PASTE: u32 = 128;
 
 impl pb::VirtualDisplay {
     pub fn normalized(&self) -> Result<Self, String> {
@@ -158,7 +160,7 @@ pub fn platform_capabilities() -> u32 {
             CAP_IMAGE
         }
         | if cfg!(any(windows, target_os = "macos")) {
-            CAP_FILES
+            CAP_FILES | CAP_FILE_PASTE
         } else {
             0
         }

@@ -131,10 +131,24 @@ mod paste_tests {
     use crate::{control::*, session, Transport};
     #[test]
     fn paste_is_bounded_and_uses_reliable_control_on_all_transports() {
+        let files = pb::ClipboardOffer {
+            offer_id: 3,
+            items: vec![pb::NativeFileItem {
+                rel_path: "报告 1.txt".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         for message in [
             ControlMessage::ClipboardPaste(pb::ClipboardPaste {
                 request_id: 7,
                 text: "中文🙂\ntext".into(),
+                files: None,
+            }),
+            ControlMessage::ClipboardPaste(pb::ClipboardPaste {
+                request_id: 8,
+                files: Some(files.clone()),
+                ..Default::default()
             }),
             ControlMessage::ClipboardPasteResult(pb::ClipboardPasteResult {
                 request_id: 7,
@@ -172,10 +186,34 @@ mod paste_tests {
             pb::ClipboardPaste {
                 request_id: 0,
                 text: "x".into(),
+                files: None,
             },
             pb::ClipboardPaste {
                 request_id: 1,
                 text: "x".repeat(MAX_CLIPBOARD_TEXT + 1),
+                files: None,
+            },
+            pb::ClipboardPaste {
+                request_id: 2,
+                files: Some(pb::ClipboardOffer::default()),
+                ..Default::default()
+            },
+            pb::ClipboardPaste {
+                request_id: 3,
+                text: "mixed".into(),
+                files: Some(files),
+            },
+            pb::ClipboardPaste {
+                request_id: 4,
+                files: Some(pb::ClipboardOffer {
+                    offer_id: 4,
+                    items: vec![pb::NativeFileItem {
+                        rel_path: "../outside".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
             },
         ] {
             let frame = ControlMessage::ClipboardPaste(request).encode_frame();

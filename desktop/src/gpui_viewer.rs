@@ -1,5 +1,8 @@
 //! Remote desktop windows backed by the platform GPUI renderer.
+mod clipboard;
 mod details;
+#[cfg(target_os = "macos")]
+mod file_drop;
 mod platform;
 
 use crate::{
@@ -310,6 +313,9 @@ struct Viewer {
     display_open: bool,
     display_spec: pb::VirtualDisplay,
     display_message: String,
+    clipboard_open: bool,
+    clipboard_enabled: bool,
+    clipboard_message: String,
     toolbar: bool,
     screens: Vec<pb::ScreenInfo>,
     route: Option<ScreenInputTarget>,
@@ -320,6 +326,8 @@ struct Viewer {
     relative: bool,
     #[cfg(target_os = "macos")]
     relative_pointer: Option<platform::RelativePointer>,
+    #[cfg(target_os = "macos")]
+    file_drop: Option<file_drop::Status>,
     refresh_at: Instant,
     heartbeat: Instant,
     latest: Option<[u64; 5]>,
@@ -470,6 +478,9 @@ impl Viewer {
             display_spec,
             display_open: false,
             display_message: String::new(),
+            clipboard_open: false,
+            clipboard_enabled: false,
+            clipboard_message: String::new(),
             detached,
             native,
             focus,
@@ -493,6 +504,8 @@ impl Viewer {
             relative: false,
             #[cfg(target_os = "macos")]
             relative_pointer: None,
+            #[cfg(target_os = "macos")]
+            file_drop: None,
             refresh_at: Instant::now(),
             heartbeat: Instant::now(),
             latest: None,
@@ -603,6 +616,8 @@ impl Viewer {
         self.render.borrow_mut().viewport = Viewport::default();
         self.telemetry.lock().unwrap().clear();
         self.info = None;
+        self.clipboard_enabled = false;
+        self.clipboard_message.clear();
         self.latest = None;
         self.connecting = true;
         self.error = None;
@@ -631,18 +646,28 @@ impl Viewer {
         let screen_state = {
             let state = self.app.state.as_ref();
             let clients = state.client.lock().unwrap();
-            self.connection(&clients)
-                .and_then(|c| c.handle.as_ref())
-                .map(|handle| {
-                    (
-                        handle.screens.clone(),
-                        handle.visibility.clone(),
-                        handle.bridge.views.clone(),
-                        handle.is_closed(),
-                    )
-                })
+            self.connection(&clients).and_then(|connection| {
+                let handle = connection.handle.as_ref()?;
+                Some((
+                    handle.screens.clone(),
+                    handle.visibility.clone(),
+                    handle.bridge.views.clone(),
+                    handle.is_closed(),
+                    handle.clipboard_enabled(),
+                    connection.info.as_ref().map(|info| info.clipboard_enabled),
+                ))
+            })
         };
-        if let Some((screens, visibility, views, closed)) = screen_state {
+        if let Some((screens, visibility, views, closed, clipboard_enabled, clipboard_requested)) =
+            screen_state
+        {
+            if self.clipboard_enabled != clipboard_enabled {
+                self.clipboard_enabled = clipboard_enabled;
+                changed = true;
+            }
+            if let Some(requested) = clipboard_requested {
+                self.params.clipboard_enabled = requested;
+            }
             if closed {
                 self.release();
                 let reason = self
@@ -750,6 +775,10 @@ impl Viewer {
             changed |= self.details;
         }
         drop(render);
+        #[cfg(target_os = "macos")]
+        if self.file_drop.is_some() {
+            changed |= self.refresh_file_drop();
+        }
         if seconds >= 0.5 {
             let route = self.diagnostics["traffic"]["route"].clone();
             self.sample_diagnostics();
@@ -807,7 +836,10 @@ impl Viewer {
             self.relative_origin = None;
         }
         #[cfg(target_os = "macos")]
-        self.relative_pointer.take();
+        {
+            self.relative_pointer.take();
+            self.file_drop = None;
+        }
     }
 
     fn pointer(&mut self, position: Point<Pixels>, allow_capture: bool) -> bool {
@@ -1401,6 +1433,7 @@ impl Render for Viewer {
                 cx.listener(|view, _, _, cx| {
                     view.screens_open = !view.screens_open;
                     view.display_open = false;
+                    view.clipboard_open = false;
                     cx.notify();
                 }),
             ))
@@ -1416,6 +1449,7 @@ impl Render for Viewer {
                         cx.listener(|view, _, _, cx| {
                             view.release();
                             view.screens_open = false;
+                            view.clipboard_open = false;
                             view.display_open = !view.display_open;
                             if view.display_open {
                                 if let Some(current) =
@@ -1429,6 +1463,23 @@ impl Render for Viewer {
                     ))
                 },
             )
+            .when(self.info.is_some(), |bar| {
+                bar.child(control(
+                    "clipboard",
+                    if self.clipboard_enabled {
+                        "剪贴板：开 ▾"
+                    } else {
+                        "剪贴板：关 ▾"
+                    },
+                    cx.listener(|view, _, _, cx| {
+                        view.release();
+                        view.screens_open = false;
+                        view.display_open = false;
+                        view.clipboard_open = !view.clipboard_open;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(
                 caption(
                     div()
@@ -1582,7 +1633,12 @@ impl Render for Viewer {
                 )
                 .size_full(),
             )
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _cx| {
+                // GPUI synthesizes mouse moves while Finder owns the drag.
+                #[cfg(target_os = "macos")]
+                if _cx.has_active_drag() {
+                    return;
+                }
                 view.pointer(event.position, true);
                 #[cfg(target_os = "linux")]
                 if let Some(origin) = view.relative_origin {
@@ -1619,6 +1675,24 @@ impl Render for Viewer {
                     });
                 }
             }));
+        #[cfg(target_os = "macos")]
+        {
+            stage = stage.on_drop(cx.listener(Self::drop_files));
+            if let Some(status) = &self.file_drop {
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .bottom(px(16.))
+                        .left(px(16.))
+                        .max_w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgba(0x151922eb))
+                        .child(status.message().to_owned()),
+                );
+            }
+        }
         for (button, number) in [
             (MouseButton::Left, 1),
             (MouseButton::Right, 2),
@@ -1657,12 +1731,17 @@ impl Render for Viewer {
             .flex()
             .flex_col()
             .when(fullscreen, |panel| {
+                #[cfg(target_os = "macos")]
+                let panel = panel.occlude();
                 panel.absolute().top_0().left_0().right_0()
             })
             .when(toolbar, |panel| panel.child(top))
             .when(self.screens_open, |panel| panel.child(screen_list))
             .when(self.display_open, |panel| {
                 panel.child(self.display_menu(cx))
+            })
+            .when(self.clipboard_open, |panel| {
+                panel.child(self.clipboard_menu(cx))
             });
         let contents = if fullscreen {
             [stage.into_any_element(), panel.into_any_element()]
@@ -1685,13 +1764,20 @@ impl Render for Viewer {
                         view.release();
                         cx.notify();
                     }
+                    "escape" if view.clipboard_open || view.screens_open || view.display_open => {
+                        view.clipboard_open = false;
+                        view.screens_open = false;
+                        view.display_open = false;
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }))
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
                 if window.is_fullscreen() {
                     let y = f32::from(event.position.y);
-                    let show = y < 8. || (view.toolbar && y < 54.);
+                    let menu_open = view.screens_open || view.display_open || view.clipboard_open;
+                    let show = y < 8. || (view.toolbar && (menu_open || y < 54.));
                     if view.toolbar != show {
                         view.toolbar = show;
                         cx.notify();

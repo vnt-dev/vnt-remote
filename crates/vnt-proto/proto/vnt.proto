@@ -624,10 +624,12 @@ message AgentMessage {
 }
 
 // One-shot controller -> host command. Never replay after channel recovery.
-// The host writes text before invoking its own OS paste shortcut.
+// One screen-scoped command. The host publishes the payload before invoking paste.
 message ClipboardPaste {
   uint32 request_id = 1;
   string text = 2;
+  // Requires CAP_FILE_PASTE. Only metadata travels here, file bytes are pulled on demand.
+  ClipboardOffer files = 3;
 }
 message ClipboardPasteResult {
   uint32 request_id = 1;
